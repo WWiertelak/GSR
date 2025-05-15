@@ -1,5 +1,6 @@
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
+import numpy as np
 
 
 def plot_data(time_column, df1, df2, df3, name1, name2, name3):
@@ -39,3 +40,23 @@ def plot_data(time_column, df1, df2, df3, name1, name2, name3):
     plt.xticks(rotation=45)
     plt.tight_layout()
     plt.show()
+
+def despike_absjump(df, column="MICROSIEMENS", delta_thresh=0.0, win=3):
+    x = df[column].to_numpy(copy=True)
+    n = len(x)
+
+    mask = np.zeros(n, dtype=bool)
+    i = 1
+    while i < n:
+        if abs(x[i] - x[i - 1]) > delta_thresh:
+            start = i
+            end = min(i + win, n)
+            x[start:end] = x[i - 1]
+            mask[start:end] = True
+            i = end
+        else:
+            i += 1
+
+    out_df = df.copy()
+    out_df[column] = x
+    return out_df, mask
