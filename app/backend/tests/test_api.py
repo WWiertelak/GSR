@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+APP_ROOT = Path(__file__).resolve().parents[2]
+STORAGE_ROOT = (APP_ROOT / "storage").resolve()
+TEST_STORAGE_ROOT = STORAGE_ROOT / "test_api_storage"
+TEST_DATABASE_PATH = STORAGE_ROOT / "test_api.db"
+
+os.environ["DATABASE_URL"] = f"sqlite:///{TEST_DATABASE_PATH.as_posix()}"
+os.environ["STORAGE_ROOT"] = str(TEST_STORAGE_ROOT)
+
+from app.db import Base, SessionLocal, engine  # noqa: E402
+from app.main import app  # noqa: E402
+from app.models import AnalysisRun  # noqa: E402
+
+from .test_helpers import build_esense_csv  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def reset_database() -> None:
+    Base.metadata.drop_all(bind=engine)
+    Base.metadata.create_all(bind=engine)
+    shutil.rmtree(TEST_STORAGE_ROOT, ignore_errors=True)
+    TEST_STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+@pytest.fixture()
+def client() -> TestClient:
+    return TestClient(app)
+
+
+def test_full_api_flow(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Demo Project", "description": "pipeline smoke", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "a.csv"
+    file_b = tmp_path / "b.csv"
+    build_esense_csv(file_a, time_column="TIMESTAMP", rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, time_column="ZNACZNIKI CZASU", rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+    assert len(upload_response.json()) == 2
+
+    preview_response = client.post(
+        f"/projects/{project_id}/pipeline/preview",
+        json={"config": {"scaling_enabled": True}},
+    )
+    assert preview_response.status_code == 200
+    preview_payload = preview_response.json()
+    assert preview_payload["aliases"] == ["A", "B"]
+    assert preview_payload["datasets"]
+    assert preview_payload["config"]["scaling_enabled"] is True
+
+    segment_response = client.post(f"/projects/{project_id}/analysis/segment", json={})
+    assert segment_response.status_code == 200
+    segment_payload = segment_response.json()
+    assert segment_payload["segments"]
+
+    corr_response = client.post(f"/projects/{project_id}/analysis/correlations", json={})
+    assert corr_response.status_code == 200
+    corr_payload = corr_response.json()
+    assert len(corr_payload["global_matrix"]) == 2
+
+    trend_response = client.post(f"/projects/{project_id}/analysis/trends", json={})
+    assert trend_response.status_code == 200
+    trend_payload = trend_response.json()
+    assert trend_payload["segments"]
+
+    export_response = client.post(f"/projects/{project_id}/export/segments-csv", json={})
+    assert export_response.status_code == 200
+    export_payload = export_response.json()
+    assert export_payload["row_count"] > 0
+
+    download_response = client.get(export_payload["download_url"])
+    assert download_response.status_code == 200
+    assert "project_id" in download_response.text.splitlines()[0]
+
+
+def test_segment_analysis_requires_scaling(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Scaling Required", "description": "segment guard", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "a.csv"
+    file_b = tmp_path / "b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    segment_response = client.post(f"/projects/{project_id}/analysis/segment", json={})
+    assert segment_response.status_code == 400
+    assert segment_response.json()["detail"] == "Enable scaling before running segmentation or segment-based analysis"
+
+
+def test_segment_analysis_reuses_cached_run(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Cache Project", "description": "segment cache", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "cache-a.csv"
+    file_b = tmp_path / "cache-b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    payload = {
+        "config": {
+            "scaling_enabled": True,
+            "segment_width": 5,
+            "segment_pen": 0.5,
+        }
+    }
+    first_response = client.post(f"/projects/{project_id}/analysis/segment", json=payload)
+    assert first_response.status_code == 200
+    first_payload = first_response.json()
+
+    second_response = client.post(f"/projects/{project_id}/analysis/segment", json=payload)
+    assert second_response.status_code == 200
+    second_payload = second_response.json()
+
+    assert second_payload["run"]["id"] == first_payload["run"]["id"]
+    assert second_payload["segments"] == first_payload["segments"]
+    assert second_payload["breakpoints"] == first_payload["breakpoints"]
+    assert second_payload["traces"] == first_payload["traces"]
+    with SessionLocal() as db:
+        runs = db.scalars(
+            select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "segment")
+        ).all()
+    assert len(runs) == 1
+    assert runs[0].artifact_path is not None
+
+
+def test_dataset_alias_edit_delete_and_project_delete(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Editable Project", "description": "dataset controls", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "editable-a.csv"
+    file_b = tmp_path / "editable-b.csv"
+    build_esense_csv(file_a, rows=200, seed_offset=0.1)
+    build_esense_csv(file_b, rows=200, seed_offset=0.3)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+    datasets = upload_response.json()
+    dataset_a_id = next(dataset["id"] for dataset in datasets if dataset["alias"] == "A")
+    dataset_b_id = next(dataset["id"] for dataset in datasets if dataset["alias"] == "B")
+
+    rename_response = client.patch(
+        f"/projects/{project_id}/datasets/{dataset_a_id}",
+        json={"alias": "A_RENAMED"},
+    )
+    assert rename_response.status_code == 200
+    assert rename_response.json()["alias"] == "A_RENAMED"
+
+    duplicate_alias_response = client.patch(
+        f"/projects/{project_id}/datasets/{dataset_a_id}",
+        json={"alias": "B"},
+    )
+    assert duplicate_alias_response.status_code == 400
+    assert duplicate_alias_response.json()["detail"] == "Alias already exists in this project"
+
+    delete_dataset_response = client.delete(f"/projects/{project_id}/datasets/{dataset_b_id}")
+    assert delete_dataset_response.status_code == 204
+
+    project_details = client.get(f"/projects/{project_id}")
+    assert project_details.status_code == 200
+    assert [dataset["alias"] for dataset in project_details.json()["datasets"]] == ["A_RENAMED"]
+
+    delete_project_response = client.delete(f"/projects/{project_id}")
+    assert delete_project_response.status_code == 204
+    assert client.get(f"/projects/{project_id}").status_code == 404
+
+    project_storage_path = TEST_STORAGE_ROOT / "projects" / project_id
+    assert not project_storage_path.exists()

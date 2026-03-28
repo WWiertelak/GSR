@@ -1,0 +1,36 @@
+services:
+  api:
+    build:
+      context: ./backend
+    container_name: gsr-api
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-sqlite:////app/storage/gsr.db}
+      STORAGE_ROOT: /app/storage
+      CORS_ORIGINS: ${CORS_ORIGINS}
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-100}
+    volumes:
+      - ./storage:/app/storage
+    expose:
+      - "8000"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.prod
+      args:
+        VITE_API_URL: ${VITE_API_URL:-/api}
+    container_name: gsr-web
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}:80"
+    restart: unless-stopped
+
