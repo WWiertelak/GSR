@@ -75,6 +75,7 @@ def test_full_api_flow(client: TestClient, tmp_path: Path) -> None:
     assert segment_response.status_code == 200
     segment_payload = segment_response.json()
     assert segment_payload["segments"]
+    assert segment_payload["signal_diagnostics"]
 
     corr_response = client.post(f"/projects/{project_id}/analysis/correlations", json={})
     assert corr_response.status_code == 200
@@ -124,16 +125,16 @@ def test_segment_analysis_requires_scaling(client: TestClient, tmp_path: Path) -
     assert segment_response.json()["detail"] == "Enable scaling before running segmentation or segment-based analysis"
 
 
-def test_segment_analysis_reuses_cached_run(client: TestClient, tmp_path: Path) -> None:
+def test_segment_analysis_reuses_saved_run(client: TestClient, tmp_path: Path) -> None:
     project_response = client.post(
         "/projects",
-        json={"name": "Cache Project", "description": "segment cache", "ui_language": "pl,en"},
+        json={"name": "Saved Project", "description": "segment reuse", "ui_language": "pl,en"},
     )
     assert project_response.status_code == 201
     project_id = project_response.json()["id"]
 
-    file_a = tmp_path / "cache-a.csv"
-    file_b = tmp_path / "cache-b.csv"
+    file_a = tmp_path / "saved-a.csv"
+    file_b = tmp_path / "saved-b.csv"
     build_esense_csv(file_a, rows=220, seed_offset=0.0)
     build_esense_csv(file_b, rows=220, seed_offset=0.4)
 
@@ -151,7 +152,6 @@ def test_segment_analysis_reuses_cached_run(client: TestClient, tmp_path: Path) 
         "config": {
             "scaling_enabled": True,
             "segment_width": 5,
-            "segment_pen": 0.5,
         }
     }
     first_response = client.post(f"/projects/{project_id}/analysis/segment", json=payload)
@@ -166,12 +166,216 @@ def test_segment_analysis_reuses_cached_run(client: TestClient, tmp_path: Path) 
     assert second_payload["segments"] == first_payload["segments"]
     assert second_payload["breakpoints"] == first_payload["breakpoints"]
     assert second_payload["traces"] == first_payload["traces"]
+    assert second_payload["signal_diagnostics"] == first_payload["signal_diagnostics"]
     with SessionLocal() as db:
         runs = db.scalars(
             select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "segment")
         ).all()
     assert len(runs) == 1
     assert runs[0].artifact_path is not None
+
+
+def test_segment_traces_match_scaled_preview_samples(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Trace Consistency", "description": "preview vs segment", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "trace-a.csv"
+    file_b = tmp_path / "trace-b.csv"
+    build_esense_csv(file_a, rows=240, seed_offset=0.0)
+    build_esense_csv(file_b, rows=240, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    payload = {
+        "config": {
+            "scaling_enabled": True,
+            "downsample_factor": 8,
+        }
+    }
+
+    preview_response = client.post(f"/projects/{project_id}/pipeline/preview", json=payload)
+    assert preview_response.status_code == 200
+    preview_payload = preview_response.json()
+
+    segment_response = client.post(f"/projects/{project_id}/analysis/segment", json=payload)
+    assert segment_response.status_code == 200
+    segment_payload = segment_response.json()
+
+    preview_by_alias = {dataset["alias"]: dataset["scaled"] for dataset in preview_payload["datasets"]}
+
+    for trace in segment_payload["traces"]:
+        deduplicated_scaled_points = []
+        seen_time_keys: set[float] = set()
+        for point in preview_by_alias[trace["alias"]]:
+            time_key = round(float(point["x"]), 3)
+            if time_key in seen_time_keys:
+                continue
+            seen_time_keys.add(time_key)
+            deduplicated_scaled_points.append(point)
+
+        expected_indexes = list(range(0, len(deduplicated_scaled_points), segment_payload["used_downsample_factor"]))
+        if expected_indexes[-1] != len(deduplicated_scaled_points) - 1:
+            expected_indexes.append(len(deduplicated_scaled_points) - 1)
+
+        expected_points = [deduplicated_scaled_points[index] for index in expected_indexes]
+        assert trace["x"] == pytest.approx([float(point["x"]) for point in expected_points])
+        assert trace["y"] == pytest.approx([float(point["y"]) for point in expected_points])
+
+
+def test_preview_reuses_saved_result_and_recomputes_on_config_change(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Preview Saved Project", "description": "preview reuse", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "preview-a.csv"
+    file_b = tmp_path / "preview-b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    first = client.post(
+        f"/projects/{project_id}/pipeline/preview",
+        json={"config": {"scaling_enabled": True, "median_kernel": 5}},
+    )
+    assert first.status_code == 200
+
+    second = client.post(
+        f"/projects/{project_id}/pipeline/preview",
+        json={"config": {"scaling_enabled": True, "median_kernel": 5}},
+    )
+    assert second.status_code == 200
+
+    with SessionLocal() as db:
+        preview_runs = db.scalars(
+            select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "preview")
+        ).all()
+    assert len(preview_runs) == 1
+
+    changed = client.post(
+        f"/projects/{project_id}/pipeline/preview",
+        json={"config": {"scaling_enabled": True, "median_kernel": 9}},
+    )
+    assert changed.status_code == 200
+    with SessionLocal() as db:
+        preview_runs_after_change = db.scalars(
+            select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "preview")
+        ).all()
+    assert len(preview_runs_after_change) == 2
+
+
+def test_correlations_and_trends_reuse_saved_runs(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Analysis Saved Project", "description": "analysis reuse", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "analysis-a.csv"
+    file_b = tmp_path / "analysis-b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    request_payload = {
+        "config": {
+            "scaling_enabled": True,
+            "median_kernel": 5,
+            "segment_width": 5,
+        }
+    }
+
+    corr_first = client.post(f"/projects/{project_id}/analysis/correlations", json=request_payload)
+    assert corr_first.status_code == 200
+    corr_first_payload = corr_first.json()
+    corr_second = client.post(f"/projects/{project_id}/analysis/correlations", json=request_payload)
+    assert corr_second.status_code == 200
+    corr_second_payload = corr_second.json()
+    assert corr_second_payload["run"]["id"] == corr_first_payload["run"]["id"]
+
+    trend_first = client.post(f"/projects/{project_id}/analysis/trends", json=request_payload)
+    assert trend_first.status_code == 200
+    trend_first_payload = trend_first.json()
+    trend_second = client.post(f"/projects/{project_id}/analysis/trends", json=request_payload)
+    assert trend_second.status_code == 200
+    trend_second_payload = trend_second.json()
+    assert trend_second_payload["run"]["id"] == trend_first_payload["run"]["id"]
+
+
+def test_export_reuses_saved_csv(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Export Saved Project", "description": "export reuse", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "export-a.csv"
+    file_b = tmp_path / "export-b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    payload = {
+        "config": {
+            "scaling_enabled": True,
+            "median_kernel": 5,
+            "segment_width": 5,
+        }
+    }
+
+    first = client.post(f"/projects/{project_id}/export/segments-csv", json=payload)
+    assert first.status_code == 200
+    first_payload = first.json()
+
+    second = client.post(f"/projects/{project_id}/export/segments-csv", json=payload)
+    assert second.status_code == 200
+    second_payload = second.json()
+    assert second_payload["filename"] == first_payload["filename"]
+    assert second_payload["download_url"] == first_payload["download_url"]
+    assert second_payload["run"]["id"] == first_payload["run"]["id"]
 
 
 def test_dataset_alias_edit_delete_and_project_delete(client: TestClient, tmp_path: Path) -> None:

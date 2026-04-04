@@ -31,6 +31,30 @@ def _clean_columns(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _parse_time_column(marker: pd.Series, second: pd.Series | None) -> pd.Series:
+    marker = marker.astype(str)
+    parsed_with_ms = pd.to_datetime(marker, format="%H:%M:%S:%f", errors="coerce")
+    parsed_without_ms = pd.to_datetime(marker, format="%H:%M:%S", errors="coerce")
+    parsed = parsed_with_ms.fillna(parsed_without_ms)
+
+    if second is None:
+        return parsed
+
+    second_numeric = pd.to_numeric(second, errors="coerce")
+    should_reconstruct = parsed_with_ms.isna() & parsed_without_ms.notna() & second_numeric.notna()
+
+    anchor_candidates = parsed_with_ms.notna() & second_numeric.notna()
+    if not anchor_candidates.any():
+        return parsed
+
+    anchor_index = int(np.flatnonzero(anchor_candidates.to_numpy())[0])
+    anchor_time = parsed_with_ms.iloc[anchor_index]
+    anchor_second = float(second_numeric.iloc[anchor_index])
+    reconstructed = anchor_time + pd.to_timedelta(second_numeric - anchor_second, unit="s")
+
+    return parsed.where(~should_reconstruct, reconstructed)
+
+
 def load_esense_csv(path: Path) -> tuple[pd.DataFrame, dict[str, object]]:
     skiprows = detect_skiprows(path)
     raw_df = pd.read_csv(path, sep=";", skiprows=skiprows, engine="python")
@@ -44,18 +68,18 @@ def load_esense_csv(path: Path) -> tuple[pd.DataFrame, dict[str, object]]:
     if "MICROSIEMENS" not in raw_df.columns:
         raise ParseError(f"Missing MICROSIEMENS column in file {path.name}")
 
+    second_column = "SEKUNDA" if "SEKUNDA" in raw_df.columns else "SECOND" if "SECOND" in raw_df.columns else None
+    second = pd.to_numeric(raw_df[second_column], errors="coerce") if second_column else None
+
     marker = raw_df[time_column].astype(str)
     marker = marker.replace({"Wstrzymane": np.nan, "nan": np.nan, "None": np.nan}).ffill()
-    time = pd.to_datetime(marker, format="%H:%M:%S:%f", errors="coerce")
+    time = _parse_time_column(marker, second)
 
     micros = raw_df["MICROSIEMENS"].astype(str).str.replace(",", ".", regex=False).str.replace(" ", "", regex=False)
     micros = pd.to_numeric(micros, errors="coerce")
 
-    second_column = "SEKUNDA" if "SEKUNDA" in raw_df.columns else "SECOND" if "SECOND" in raw_df.columns else None
-    if second_column is None:
+    if second is None:
         second = pd.Series(np.arange(len(raw_df), dtype=float))
-    else:
-        second = pd.to_numeric(raw_df[second_column], errors="coerce")
 
     normalized = pd.DataFrame(
         {

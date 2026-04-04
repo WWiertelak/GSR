@@ -5,7 +5,7 @@ export type PipelineConfig = {
   scaling_enabled: boolean;
   scaling_method: "minmax";
   segment_width: number;
-  segment_pen: number;
+  cluster_tolerance_seconds: number;
   downsample_factor: number;
   time_range_from: number | null;
   time_range_to: number | null;
@@ -73,15 +73,61 @@ export type SegmentResponse = {
     end_relative: number;
     start_index: number;
     end_index: number;
+    segment_reason?: {
+      boundary_index: number;
+      quality: string;
+      support: number;
+      source_aliases: string[];
+      local_zscore: number;
+      evidence: Record<string, number | null>;
+    };
   }>;
   traces: Array<{
     alias: string;
     x: number[];
     y: number[];
   }>;
+  signal_diagnostics: Array<{
+    alias: string;
+    tested_k: number[];
+    costs: number[];
+    bics: number[];
+    k_elbow: number;
+    k_bic: number;
+    selected_k: number;
+    breakpoints: number[];
+    boundary_times: number[];
+    signal: {
+      x: number[];
+      y: number[];
+    };
+    segments: Array<{
+      segment_no: number;
+      start_time: string;
+      end_time: string;
+      start_relative: number;
+      end_relative: number;
+      start_index: number;
+      end_index: number;
+    }>;
+  }>;
+  consensus_chart?: {
+    x: number[];
+    consensus: number[];
+    per_alias: Array<{
+      alias: string;
+      y: number[];
+    }>;
+    breakpoint_times: number[];
+  };
 };
 
 export type CorrelationResponse = {
+  run: {
+    id: string;
+    created_at: string;
+    kind: string;
+  };
   aliases: string[];
   global_matrix: number[][];
   per_segment: Array<{
@@ -95,6 +141,11 @@ export type CorrelationResponse = {
 };
 
 export type TrendResponse = {
+  run: {
+    id: string;
+    created_at: string;
+    kind: string;
+  };
   aliases: string[];
   segments: Array<{
     segment_no: number;
@@ -107,6 +158,11 @@ export type TrendResponse = {
 };
 
 export type ExportResponse = {
+  run: {
+    id: string;
+    created_at: string;
+    kind: string;
+  };
   row_count: number;
   filename: string;
   download_url: string;
@@ -116,8 +172,20 @@ const jsonHeaders = {
   "Content-Type": "application/json"
 };
 
+const noCacheHeaders = {
+  "Cache-Control": "no-cache, no-store, must-revalidate",
+  Pragma: "no-cache"
+};
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, init);
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...init,
+    cache: "no-store",
+    headers: {
+      ...noCacheHeaders,
+      ...(init?.headers ?? {})
+    }
+  });
   if (!response.ok) {
     let detail = response.statusText;
     try {
@@ -138,11 +206,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 export function defaultPipelineConfig(): PipelineConfig {
   return {
     median_kernel: 0,
-    scaling_enabled: false,
+    scaling_enabled: true,
     scaling_method: "minmax",
-    segment_width: 5,
-    segment_pen: 0.5,
-    downsample_factor: 1,
+    segment_width: 30,
+    cluster_tolerance_seconds: 15.0,
+    downsample_factor: 100,
     time_range_from: null,
     time_range_to: null,
     signal_colors: {}
@@ -200,7 +268,9 @@ export async function uploadDatasets(projectId: string, files: File[], aliases: 
 
   const response = await fetch(`${API_BASE}/projects/${projectId}/datasets/upload`, {
     method: "POST",
-    body: formData
+    body: formData,
+    cache: "no-store",
+    headers: noCacheHeaders
   });
   if (!response.ok) {
     const errorBody = await response.json().catch(() => ({}));

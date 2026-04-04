@@ -7,11 +7,28 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import ruptures as rpt
-from scipy.signal import decimate, medfilt
+try:
+    from kneed import KneeLocator
+except ImportError:  # pragma: no cover - optional dependency fallback
+    KneeLocator = None
+from scipy.ndimage import gaussian_filter1d
+from scipy.signal import butter, filtfilt, find_peaks, medfilt
 from sklearn.preprocessing import MinMaxScaler
 
 from .parser import load_esense_csv
 from .schemas import PipelineConfig
+
+PHYSIO_MIN_US = 0.5
+PHYSIO_MAX_US = 20.0
+ZSCORE_THRESHOLD = 3.5
+JUMP_SIGMA = 3.5
+IQR_FACTOR = 1.5
+
+FILTER_FS = 5.0
+FILTER_CUTOFF = 0.05
+FILTER_ORDER = 4
+
+MAX_TESTED_BREAKPOINTS = 20
 
 
 @dataclass
@@ -29,6 +46,9 @@ class PipelineResult:
     dataset_states: dict[str, DatasetPipelineState]
     merged_scaled: pd.DataFrame
     merged_decimated: pd.DataFrame
+    alias_diagnostics: dict[str, dict[str, Any]]
+    alias_curves: dict[str, np.ndarray]
+    consensus_curve: np.ndarray
     breakpoints: list[int]
     segments: list[dict[str, Any]]
     used_downsample_factor: int
@@ -64,7 +84,7 @@ def _sample_points(
     for _, row in sampled.iterrows():
         x = row[x_col]
         if hasattr(x, "isoformat"):
-            x = x.isoformat()  # datetime
+            x = x.isoformat()
         points.append({"x": x, "y": float(row[y_col])})
     return points
 
@@ -76,6 +96,502 @@ def _downsample_factor(preferred: int, signal_len: int) -> int:
     if signal_len < factor * 3:
         return 1
     return factor
+
+
+def _downsample_indexes(signal_len: int, factor: int) -> np.ndarray:
+    if signal_len <= 0:
+        return np.array([], dtype=int)
+    if factor <= 1:
+        return np.arange(signal_len, dtype=int)
+
+    indexes = np.arange(0, signal_len, factor, dtype=int)
+    if indexes[-1] != signal_len - 1:
+        indexes = np.append(indexes, signal_len - 1)
+    return indexes
+
+
+def _detect_outliers_pilot(values: np.ndarray) -> np.ndarray:
+    finite = np.isfinite(values)
+    mask = ~finite
+
+    if not finite.any():
+        return mask
+
+    # Physical range for GSR in microsiemens.
+    physical_mask = finite & ((values < PHYSIO_MIN_US) | (values > PHYSIO_MAX_US))
+
+    finite_values = values[finite]
+    mean = float(np.mean(finite_values))
+    std = float(np.std(finite_values))
+    if std > 1e-9:
+        zscore_mask = finite & (np.abs((values - mean) / std) > ZSCORE_THRESHOLD)
+    else:
+        zscore_mask = np.zeros_like(values, dtype=bool)
+
+    # Jump detection on first-order differences.
+    diff = np.diff(np.where(finite, values, np.nan), prepend=np.nan)
+    abs_diff = np.abs(diff)
+    valid_diff = np.isfinite(abs_diff)
+    if valid_diff.any():
+        diff_mean = float(np.mean(abs_diff[valid_diff]))
+        diff_std = float(np.std(abs_diff[valid_diff]))
+        jump_threshold = diff_mean + JUMP_SIGMA * diff_std
+        jump_mask = valid_diff & (abs_diff > jump_threshold)
+    else:
+        jump_mask = np.zeros_like(values, dtype=bool)
+
+    if finite_values.size >= 4:
+        q1, q3 = np.percentile(finite_values, [25, 75])
+        iqr = q3 - q1
+        low = q1 - IQR_FACTOR * iqr
+        high = q3 + IQR_FACTOR * iqr
+        iqr_mask = finite & ((values < low) | (values > high))
+    else:
+        iqr_mask = np.zeros_like(values, dtype=bool)
+
+    return mask | physical_mask | zscore_mask | jump_mask | iqr_mask
+
+
+def _pilot_clean_signal(values: np.ndarray, config: PipelineConfig) -> np.ndarray:
+    values = np.asarray(values, dtype=float)
+    if values.size == 0:
+        return values
+
+    outliers = _detect_outliers_pilot(values)
+    cleaned = values.copy()
+    cleaned[outliers] = np.nan
+
+    series = pd.Series(cleaned)
+    series = series.interpolate(method="linear", limit_direction="both")
+    if series.isna().any():
+        finite_original = values[np.isfinite(values)]
+        fallback = float(np.median(finite_original)) if finite_original.size else 0.0
+        series = series.ffill().bfill().fillna(fallback)
+    cleaned = series.to_numpy(dtype=float)
+
+    normalized_cutoff = FILTER_CUTOFF / (FILTER_FS / 2.0)
+    if 0.0 < normalized_cutoff < 1.0 and cleaned.size >= 16:
+        b, a = butter(FILTER_ORDER, normalized_cutoff, btype="low", analog=False)
+        padlen = 3 * (max(len(a), len(b)) - 1)
+        if cleaned.size > padlen:
+            try:
+                cleaned = filtfilt(b, a, cleaned)
+            except ValueError:
+                pass
+
+    if config.median_kernel > 0:
+        kernel = _odd_kernel(config.median_kernel, len(cleaned))
+        if kernel > 1:
+            cleaned = medfilt(cleaned, kernel_size=kernel)
+
+    return cleaned
+
+
+def _estimate_step_seconds(time_minutes: np.ndarray) -> float:
+    if len(time_minutes) < 2:
+        return 0.2
+    diffs = np.diff(time_minutes) * 60.0
+    positive = diffs[np.isfinite(diffs) & (diffs > 0)]
+    if positive.size == 0:
+        return 0.2
+    return float(np.median(positive))
+
+
+def _change_intensity_curve(signal: np.ndarray, window_samples: int) -> np.ndarray:
+    signal = np.asarray(signal, dtype=float)
+    n = signal.size
+    if n == 0:
+        return signal
+
+    window = max(1, int(window_samples))
+    cumsum = np.concatenate([[0.0], np.cumsum(signal)])
+    cumsum_sq = np.concatenate([[0.0], np.cumsum(signal * signal)])
+
+    raw = np.zeros(n, dtype=float)
+
+    for idx in range(n):
+        left_start = max(0, idx - window)
+        left_end = idx
+        right_start = idx
+        right_end = min(n, idx + window)
+
+        left_count = left_end - left_start
+        right_count = right_end - right_start
+
+        if left_count <= 0:
+            left_mean = signal[idx]
+            left_std = 0.0
+        else:
+            left_sum = cumsum[left_end] - cumsum[left_start]
+            left_sq_sum = cumsum_sq[left_end] - cumsum_sq[left_start]
+            left_mean = left_sum / left_count
+            left_var = max(0.0, (left_sq_sum / left_count) - left_mean**2)
+            left_std = float(np.sqrt(left_var))
+
+        if right_count <= 0:
+            right_mean = signal[idx]
+            right_std = 0.0
+        else:
+            right_sum = cumsum[right_end] - cumsum[right_start]
+            right_sq_sum = cumsum_sq[right_end] - cumsum_sq[right_start]
+            right_mean = right_sum / right_count
+            right_var = max(0.0, (right_sq_sum / right_count) - right_mean**2)
+            right_std = float(np.sqrt(right_var))
+
+        raw[idx] = abs(right_mean - left_mean) + 0.5 * abs(right_std - left_std)
+
+    p95 = float(np.percentile(raw, 95)) if np.isfinite(raw).any() else 0.0
+    if p95 > 1e-12:
+        raw = raw / p95
+
+    return np.clip(raw, 0.0, None)
+
+
+def _smooth_curve(curve: np.ndarray, sigma_seconds: float, step_seconds: float) -> np.ndarray:
+    if curve.size == 0:
+        return curve
+    sigma_samples = max(1.0, float(sigma_seconds) / max(step_seconds, 1e-9))
+    return gaussian_filter1d(curve, sigma=sigma_samples, mode="nearest")
+
+
+def _elbow_k(ks: list[int], costs: list[float]) -> int:
+    if len(ks) <= 2:
+        return ks[0]
+
+    x = np.asarray(ks, dtype=float)
+    y = np.asarray(costs, dtype=float)
+
+    if KneeLocator is not None:
+        try:
+            locator = KneeLocator(x, y, curve="convex", direction="decreasing")
+            if locator.knee is not None:
+                knee = float(locator.knee)
+                nearest_idx = int(np.argmin(np.abs(x - knee)))
+                return int(ks[nearest_idx])
+        except Exception:
+            pass
+
+    x0, y0 = x[0], y[0]
+    x1, y1 = x[-1], y[-1]
+
+    denominator = float(np.hypot(y1 - y0, x1 - x0))
+    if denominator <= 1e-12:
+        return ks[int(np.argmin(y))]
+
+    distances = np.abs((y1 - y0) * x - (x1 - x0) * y + x1 * y0 - y1 * x0) / denominator
+    return ks[int(np.argmax(distances))]
+
+
+def _compute_k_diagnostics(signal: np.ndarray, window_samples: int) -> dict[str, Any]:
+    signal = np.asarray(signal, dtype=float)
+    n = signal.size
+
+    diagnostics: dict[str, Any] = {
+        "tested_k": [],
+        "costs": [],
+        "bics": [],
+        "k_elbow": 1,
+        "k_bic": 1,
+        "selected_k": 1,
+        "breakpoints": [],
+    }
+
+    if n < 4:
+        return diagnostics
+
+    width = max(2, min(int(window_samples), n - 1))
+
+    try:
+        algo = rpt.Window(width=width, model="rbf").fit(signal.reshape(-1, 1))
+    except Exception:
+        return diagnostics
+
+    max_k = min(MAX_TESTED_BREAKPOINTS, max(1, n - 2))
+
+    for k in range(1, max_k + 1):
+        try:
+            bkps = algo.predict(n_bkps=k)
+            cost = float(algo.cost.sum_of_costs(bkps))
+        except Exception:
+            continue
+
+        safe_cost = max(cost, 1e-12)
+        bic = float(n * np.log(safe_cost / n) + k * np.log(n))
+
+        diagnostics["tested_k"].append(k)
+        diagnostics["costs"].append(safe_cost)
+        diagnostics["bics"].append(bic)
+
+    if not diagnostics["tested_k"]:
+        return diagnostics
+
+    ks: list[int] = diagnostics["tested_k"]
+    costs: list[float] = diagnostics["costs"]
+    bics: list[float] = diagnostics["bics"]
+
+    diagnostics["k_elbow"] = _elbow_k(ks, costs)
+    diagnostics["k_bic"] = ks[int(np.argmin(np.asarray(bics, dtype=float)))]
+
+    selected_k = diagnostics["k_elbow"]
+    diagnostics["selected_k"] = selected_k
+    try:
+        selected_bkps = algo.predict(n_bkps=selected_k)
+    except Exception:
+        selected_bkps = [n]
+
+    internal = sorted({int(point) for point in selected_bkps if 1 <= int(point) < n})
+    diagnostics["breakpoints"] = internal
+    return diagnostics
+
+
+def _detect_consensus_peaks(
+    consensus_curve: np.ndarray,
+    step_seconds: float,
+    min_peak_distance_seconds: float,
+) -> np.ndarray:
+    if consensus_curve.size == 0:
+        return np.array([], dtype=int)
+
+    distance = max(1, int(np.ceil(min_peak_distance_seconds / max(step_seconds, 1e-9))))
+    p75 = float(np.percentile(consensus_curve, 75)) if consensus_curve.size else 0.0
+    p60 = float(np.percentile(consensus_curve, 60)) if consensus_curve.size else 0.0
+    prominence = max(0.03, 0.35 * p75)
+
+    peaks, _ = find_peaks(consensus_curve, distance=distance, prominence=prominence, height=p60)
+    return peaks.astype(int)
+
+
+def _cluster_breakpoints(
+    breakpoints_by_alias: dict[str, list[int]],
+    all_aliases: list[str],
+    tolerance_samples: int,
+) -> list[dict[str, Any]]:
+    points: list[dict[str, Any]] = []
+    for alias, breakpoints in breakpoints_by_alias.items():
+        for point in breakpoints:
+            points.append({"index": int(point), "alias": alias})
+
+    if not points:
+        return []
+
+    points.sort(key=lambda item: item["index"])
+    clusters: list[list[dict[str, Any]]] = []
+
+    current: list[dict[str, Any]] = [points[0]]
+    centroid = float(points[0]["index"])
+
+    for item in points[1:]:
+        if abs(float(item["index"]) - centroid) <= tolerance_samples:
+            current.append(item)
+            centroid = float(np.mean([entry["index"] for entry in current]))
+        else:
+            clusters.append(current)
+            current = [item]
+            centroid = float(item["index"])
+
+    clusters.append(current)
+
+    alias_count = max(1, len(all_aliases))
+    payload: list[dict[str, Any]] = []
+    for cluster in clusters:
+        indexes = [entry["index"] for entry in cluster]
+        aliases = sorted({str(entry["alias"]) for entry in cluster})
+        payload.append(
+            {
+                "center": int(round(float(np.mean(indexes)))),
+                "indexes": indexes,
+                "aliases": aliases,
+                "support": float(len(aliases) / alias_count),
+            }
+        )
+
+    payload.sort(key=lambda item: item["center"])
+    return payload
+
+
+def _filter_breakpoint_clusters(
+    clusters: list[dict[str, Any]],
+    signal_len: int,
+    min_segment_samples: int,
+) -> list[dict[str, Any]]:
+    if not clusters:
+        return []
+
+    min_segment = max(1, int(min_segment_samples))
+    accepted: list[dict[str, Any]] = []
+    prev = 0
+
+    for cluster in sorted(clusters, key=lambda item: item["center"]):
+        boundary = int(cluster["center"])
+        if boundary <= 0 or boundary >= signal_len:
+            continue
+        if boundary - prev < min_segment:
+            continue
+        accepted.append(cluster)
+        prev = boundary
+
+    while accepted and (signal_len - int(accepted[-1]["center"])) < min_segment:
+        accepted.pop()
+
+    return accepted
+
+
+def _build_breakpoint_reasons(
+    clusters: list[dict[str, Any]],
+    consensus_curve: np.ndarray,
+    consensus_peaks: np.ndarray,
+    step_seconds: float,
+) -> dict[int, dict[str, Any]]:
+    reasons: dict[int, dict[str, Any]] = {}
+    if consensus_curve.size == 0:
+        return reasons
+
+    local_window = max(1, int(np.ceil(10.0 / max(step_seconds, 1e-9))))
+
+    for cluster in clusters:
+        boundary = int(cluster["center"])
+        idx = int(np.clip(boundary, 0, len(consensus_curve) - 1))
+
+        left = max(0, idx - local_window)
+        right = min(len(consensus_curve), idx + local_window + 1)
+        local = consensus_curve[left:right]
+        local_mean = float(np.mean(local)) if local.size else 0.0
+        local_std = float(np.std(local)) if local.size else 0.0
+        boundary_cost = float(consensus_curve[idx])
+        local_zscore = (boundary_cost - local_mean) / local_std if local_std > 1e-12 else 0.0
+
+        peaks_left = consensus_peaks[consensus_peaks < boundary]
+        peaks_right = consensus_peaks[consensus_peaks > boundary]
+
+        left_peak_idx = int(peaks_left[-1]) if peaks_left.size else None
+        right_peak_idx = int(peaks_right[0]) if peaks_right.size else None
+
+        left_peak_value = float(consensus_curve[left_peak_idx]) if left_peak_idx is not None else None
+        right_peak_value = float(consensus_curve[right_peak_idx]) if right_peak_idx is not None else None
+
+        if len(cluster["aliases"]) >= 2 and cluster["support"] >= 0.66:
+            quality = "strong_shared"
+        elif len(cluster["aliases"]) >= 2 or cluster["support"] >= 0.5 or local_zscore >= 0.5:
+            quality = "moderate_shared"
+        else:
+            quality = "weak_or_individual"
+
+        reasons[boundary] = {
+            "quality": quality,
+            "support": float(cluster["support"]),
+            "source_aliases": list(cluster["aliases"]),
+            "local_zscore": float(local_zscore),
+            "evidence": {
+                "boundary_cost": boundary_cost,
+                "left_peak_index": left_peak_idx,
+                "right_peak_index": right_peak_idx,
+                "left_peak_value": left_peak_value,
+                "right_peak_value": right_peak_value,
+                "left_valley_depth": (left_peak_value - boundary_cost) if left_peak_value is not None else None,
+                "right_valley_depth": (right_peak_value - boundary_cost) if right_peak_value is not None else None,
+            },
+        }
+
+    return reasons
+
+
+def _build_segments(
+    merged_decimated: pd.DataFrame,
+    breakpoints_with_end: list[int],
+    boundary_reasons: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    segments: list[dict[str, Any]] = []
+    if merged_decimated.empty:
+        return segments
+
+    start_idx = 0
+    segment_number = 1
+    signal_len = len(merged_decimated)
+
+    for breakpoint in breakpoints_with_end:
+        if breakpoint <= start_idx:
+            continue
+        if breakpoint > signal_len:
+            breakpoint = signal_len
+
+        # Keep data slices non-overlapping, but report boundary timestamp
+        # as the same instant where the next segment starts.
+        end_index = breakpoint - 1
+        boundary_display_index = breakpoint if breakpoint < signal_len else signal_len - 1
+        reason_boundary_index = int(breakpoint)
+        if breakpoint == signal_len and start_idx in boundary_reasons:
+            # For the final segment, carry the attribution from the last
+            # real breakpoint that opened this segment.
+            reason = boundary_reasons[start_idx]
+            reason_boundary_index = int(start_idx)
+        else:
+            reason = boundary_reasons.get(
+                breakpoint,
+                {
+                    "quality": "terminal_boundary" if breakpoint == signal_len else "unclassified",
+                    "support": 1.0 if breakpoint == signal_len else 0.0,
+                    "source_aliases": [],
+                    "local_zscore": 0.0,
+                    "evidence": {},
+                },
+            )
+
+        segment = {
+            "segment_no": segment_number,
+            "start_time": str(merged_decimated["marker"].iloc[start_idx]),
+            "end_time": str(merged_decimated["marker"].iloc[boundary_display_index]),
+            "start_relative": float(merged_decimated["time"].iloc[start_idx]),
+            "end_relative": float(merged_decimated["time"].iloc[boundary_display_index]),
+            "start_index": int(start_idx),
+            "end_index": int(end_index),
+            "segment_reason": {
+                "boundary_index": reason_boundary_index,
+                **reason,
+            },
+        }
+        segments.append(segment)
+
+        start_idx = breakpoint
+        segment_number += 1
+
+    return segments
+
+
+def _build_signal_segments(
+    merged_decimated: pd.DataFrame,
+    breakpoints_with_end: list[int],
+) -> list[dict[str, Any]]:
+    segments: list[dict[str, Any]] = []
+    if merged_decimated.empty:
+        return segments
+
+    start_idx = 0
+    segment_number = 1
+    signal_len = len(merged_decimated)
+
+    for breakpoint in breakpoints_with_end:
+        if breakpoint <= start_idx:
+            continue
+        if breakpoint > signal_len:
+            breakpoint = signal_len
+
+        end_index = breakpoint - 1
+        boundary_display_index = breakpoint if breakpoint < signal_len else signal_len - 1
+        segments.append(
+            {
+                "segment_no": segment_number,
+                "start_time": str(merged_decimated["marker"].iloc[start_idx]),
+                "end_time": str(merged_decimated["marker"].iloc[boundary_display_index]),
+                "start_relative": float(merged_decimated["time"].iloc[start_idx]),
+                "end_relative": float(merged_decimated["time"].iloc[boundary_display_index]),
+                "start_index": int(start_idx),
+                "end_index": int(end_index),
+            }
+        )
+        start_idx = breakpoint
+        segment_number += 1
+
+    return segments
 
 
 def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> PipelineResult:
@@ -102,14 +618,10 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
         if synced.empty:
             raise PipelineError(f"Dataset {alias} is empty after time synchronization")
 
-        synced["relative_time"] = (synced["time"] - synced["time"].iloc[0]).dt.total_seconds() / 60
-
-        values = synced["microsiemens"].to_numpy(dtype=float)
-        kernel = _odd_kernel(config.median_kernel, len(values))
-        filtered = medfilt(values, kernel_size=kernel) if kernel > 1 else values
+        synced["relative_time"] = (synced["time"] - synced["time"].iloc[0]).dt.total_seconds() / 60.0
 
         clean = synced.copy()
-        clean["microsiemens"] = filtered
+        clean["microsiemens"] = _pilot_clean_signal(clean["microsiemens"].to_numpy(dtype=float), config)
 
         ranged = clean
         if config.time_range_from is not None:
@@ -160,77 +672,92 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
         raise PipelineError("No overlapping points after merge")
 
     merged = merged.sort_values("relative_time_key").reset_index(drop=True)
-    merged["relative_time"] = merged["relative_time_key"]
-    marker_column = f"marker_{aliases[0]}"
-    merged["marker"] = merged[marker_column].astype(str)
+    merged["relative_time"] = merged[f"relative_time_{aliases[0]}"].astype(float)
+    merged["marker"] = merged[f"marker_{aliases[0]}"].astype(str)
 
-    signal_columns = [f"microsiemens_{alias}" for alias in aliases]
     preferred_factor = config.downsample_factor if bool(config.scaling_enabled) else 1
     factor = _downsample_factor(preferred_factor, len(merged))
-
-    decimated_signals: dict[str, np.ndarray] = {}
-    if factor == 1:
-        for alias in aliases:
-            decimated_signals[alias] = merged[f"microsiemens_{alias}"].to_numpy(dtype=float)
-        decimated_time = merged["relative_time"].to_numpy(dtype=float)
-        decimated_marker = merged["marker"].astype(str).to_numpy()
-    else:
-        for alias in aliases:
-            values = merged[f"microsiemens_{alias}"].to_numpy(dtype=float)
-            decimated_signals[alias] = decimate(values, factor, zero_phase=True)
-        decimated_time = merged["relative_time"].to_numpy(dtype=float)[::factor]
-        decimated_marker = merged["marker"].astype(str).to_numpy()[::factor]
-
-    min_len = min(len(decimated_time), len(decimated_marker), *(len(values) for values in decimated_signals.values()))
-    if min_len < 2:
+    downsampled_indexes = _downsample_indexes(len(merged), factor)
+    if len(downsampled_indexes) < 2:
         raise PipelineError("Not enough points for segmentation")
 
-    merged_decimated = pd.DataFrame({"time": decimated_time[:min_len], "marker": decimated_marker[:min_len]})
-    for alias in aliases:
-        merged_decimated[f"microsiemens_{alias}"] = decimated_signals[alias][:min_len]
-
-    width = max(2, int(config.segment_width))
-    width = min(width, max(2, len(merged_decimated) - 1))
-    X_dec = merged_decimated[signal_columns].to_numpy()
-
-    if len(merged_decimated) < 4:
-        breakpoints = [len(merged_decimated)]
-    else:
-        try:
-            algo = rpt.Window(width=width, model="rbf").fit(X_dec)
-            raw_breakpoints = algo.predict(pen=max(0.001, float(config.segment_pen)))
-        except Exception:
-            raw_breakpoints = [len(merged_decimated)]
-
-        breakpoints = sorted({int(np.clip(point, 1, len(merged_decimated))) for point in raw_breakpoints})
-        if not breakpoints or breakpoints[-1] != len(merged_decimated):
-            breakpoints.append(len(merged_decimated))
-
-    segments: list[dict[str, Any]] = []
-    start_idx = 0
-    segment_number = 1
-    for breakpoint in breakpoints:
-        if breakpoint <= start_idx:
-            continue
-        end_index = breakpoint - 1
-        segment = {
-            "segment_no": segment_number,
-            "start_time": str(merged_decimated["marker"].iloc[start_idx]),
-            "end_time": str(merged_decimated["marker"].iloc[end_index]),
-            "start_relative": float(merged_decimated["time"].iloc[start_idx]),
-            "end_relative": float(merged_decimated["time"].iloc[end_index]),
-            "start_index": int(start_idx),
-            "end_index": int(end_index),
+    merged_decimated = pd.DataFrame(
+        {
+            # Analysis should see the exact post-scaling samples, only at a lower density.
+            "time": merged["relative_time"].iloc[downsampled_indexes].to_numpy(dtype=float),
+            "marker": merged["marker"].iloc[downsampled_indexes].astype(str).to_numpy(),
         }
-        segments.append(segment)
-        start_idx = breakpoint
-        segment_number += 1
+    )
+    for alias in aliases:
+        merged_decimated[f"microsiemens_{alias}"] = (
+            merged[f"microsiemens_{alias}"].iloc[downsampled_indexes].to_numpy(dtype=float)
+        )
+
+    step_seconds = _estimate_step_seconds(merged_decimated["time"].to_numpy(dtype=float))
+    segment_width_seconds = float(max(1, int(config.segment_width)))
+    window_samples = max(2, int(np.ceil(segment_width_seconds / max(step_seconds, 1e-9))))
+
+    min_peak_distance_seconds = segment_width_seconds / 2.0
+    min_segment_seconds = segment_width_seconds / 3.0
+
+    alias_breakpoints: dict[str, list[int]] = {}
+    alias_curves: dict[str, np.ndarray] = {}
+    alias_diagnostics: dict[str, dict[str, Any]] = {}
+
+    sigma_seconds = max(2.0, segment_width_seconds / 2.0)
+
+    for alias in aliases:
+        signal = merged_decimated[f"microsiemens_{alias}"].to_numpy(dtype=float)
+        curve = _change_intensity_curve(signal, window_samples)
+        smoothed_curve = _smooth_curve(curve, sigma_seconds=sigma_seconds, step_seconds=step_seconds)
+        diagnostics = _compute_k_diagnostics(signal, window_samples)
+
+        alias_breakpoints[alias] = diagnostics["breakpoints"]
+        alias_curves[alias] = smoothed_curve
+        alias_diagnostics[alias] = diagnostics
+
+    if alias_curves:
+        consensus_curve = np.max(np.vstack([alias_curves[alias] for alias in aliases]), axis=0)
+    else:
+        consensus_curve = np.zeros(len(merged_decimated), dtype=float)
+
+    consensus_curve = _smooth_curve(consensus_curve, sigma_seconds=sigma_seconds, step_seconds=step_seconds)
+    consensus_peaks = _detect_consensus_peaks(
+        consensus_curve,
+        step_seconds=step_seconds,
+        min_peak_distance_seconds=min_peak_distance_seconds,
+    )
+
+    cluster_tolerance_seconds = max(float(config.cluster_tolerance_seconds), segment_width_seconds)
+    cluster_tolerance_samples = max(1, int(np.ceil(cluster_tolerance_seconds / max(step_seconds, 1e-9))))
+    clusters = _cluster_breakpoints(alias_breakpoints, aliases, tolerance_samples=cluster_tolerance_samples)
+
+    min_segment_samples = max(1, int(np.ceil(min_segment_seconds / max(step_seconds, 1e-9))))
+    filtered_clusters = _filter_breakpoint_clusters(
+        clusters,
+        signal_len=len(merged_decimated),
+        min_segment_samples=min_segment_samples,
+    )
+
+    boundary_reasons = _build_breakpoint_reasons(
+        filtered_clusters,
+        consensus_curve=consensus_curve,
+        consensus_peaks=consensus_peaks,
+        step_seconds=step_seconds,
+    )
+
+    internal_breakpoints = [int(cluster["center"]) for cluster in filtered_clusters]
+    breakpoints = sorted({*internal_breakpoints, len(merged_decimated)})
+    segments = _build_segments(merged_decimated, breakpoints, boundary_reasons)
 
     return PipelineResult(
         aliases=aliases,
         dataset_states=dataset_states,
         merged_scaled=merged,
         merged_decimated=merged_decimated,
+        alias_diagnostics=alias_diagnostics,
+        alias_curves=alias_curves,
+        consensus_curve=consensus_curve,
         breakpoints=breakpoints,
         segments=segments,
         used_downsample_factor=factor,
@@ -263,10 +790,13 @@ def serialize_preview(result: PipelineResult, max_points: int | None = None) -> 
     }
 
 
-def serialize_decimated_traces(result: PipelineResult, max_points: int = 3000) -> list[dict[str, Any]]:
+def serialize_decimated_traces(result: PipelineResult, max_points: int | None = None) -> list[dict[str, Any]]:
     traces: list[dict[str, Any]] = []
     df = result.merged_decimated
-    stride = max(1, int(np.ceil(len(df) / max_points)))
+    if max_points is None or max_points <= 0:
+        stride = 1
+    else:
+        stride = max(1, int(np.ceil(len(df) / max_points)))
     sampled = df.iloc[::stride]
     for alias in result.aliases:
         column = f"microsiemens_{alias}"
@@ -278,6 +808,84 @@ def serialize_decimated_traces(result: PipelineResult, max_points: int = 3000) -
             }
         )
     return traces
+
+
+def serialize_signal_diagnostics(result: PipelineResult, max_points: int | None = None) -> list[dict[str, Any]]:
+    payload: list[dict[str, Any]] = []
+    df = result.merged_decimated
+    if df.empty:
+        return payload
+
+    if max_points is None or max_points <= 0:
+        stride = 1
+    else:
+        stride = max(1, int(np.ceil(len(df) / max_points)))
+    sampled = df.iloc[::stride]
+
+    for alias in result.aliases:
+        diagnostics = result.alias_diagnostics.get(alias, {})
+        tested_k = [int(value) for value in diagnostics.get("tested_k", [])]
+        costs = [float(value) for value in diagnostics.get("costs", [])]
+        bics = [float(value) for value in diagnostics.get("bics", [])]
+        breakpoints = sorted({int(point) for point in diagnostics.get("breakpoints", []) if 1 <= int(point) < len(df)})
+        boundary_times = [float(df["time"].iloc[point]) for point in breakpoints]
+        signal_segments = _build_signal_segments(df, [*breakpoints, len(df)])
+
+        payload.append(
+            {
+                "alias": alias,
+                "tested_k": tested_k,
+                "costs": costs,
+                "bics": bics,
+                "k_elbow": int(diagnostics.get("k_elbow", 1)),
+                "k_bic": int(diagnostics.get("k_bic", 1)),
+                "selected_k": int(diagnostics.get("selected_k", diagnostics.get("k_elbow", 1))),
+                "breakpoints": breakpoints,
+                "boundary_times": boundary_times,
+                "segments": signal_segments,
+                "signal": {
+                    "x": sampled["time"].astype(float).tolist(),
+                    "y": sampled[f"microsiemens_{alias}"].astype(float).tolist(),
+                },
+            }
+        )
+
+    return payload
+
+
+def serialize_consensus_chart(result: PipelineResult, max_points: int | None = None) -> dict[str, Any]:
+    df = result.merged_decimated
+    if df.empty:
+        return {"x": [], "consensus": [], "per_alias": [], "breakpoint_times": []}
+
+    if max_points is None or max_points <= 0:
+        stride = 1
+    else:
+        stride = max(1, int(np.ceil(len(df) / max_points)))
+    sampled_idx = np.arange(0, len(df), stride)
+
+    x = df["time"].to_numpy(dtype=float)[sampled_idx].tolist()
+
+    consensus_sampled = result.consensus_curve[sampled_idx].tolist() if result.consensus_curve.size else []
+
+    per_alias: list[dict[str, Any]] = []
+    for alias in result.aliases:
+        curve = result.alias_curves.get(alias)
+        if curve is not None and curve.size > 0:
+            per_alias.append({
+                "alias": alias,
+                "y": curve[sampled_idx].tolist(),
+            })
+
+    internal_bkps = sorted(set(result.breakpoints) - {len(df)})
+    breakpoint_times = [float(df["time"].iloc[bp]) for bp in internal_bkps if 0 <= bp < len(df)]
+
+    return {
+        "x": x,
+        "consensus": consensus_sampled,
+        "per_alias": per_alias,
+        "breakpoint_times": breakpoint_times,
+    }
 
 
 def _resolve_aliases(all_aliases: list[str], requested_aliases: list[str] | None) -> list[str]:

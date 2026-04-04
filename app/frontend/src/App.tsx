@@ -39,9 +39,14 @@ type UploadDraft = {
 };
 
 type PlotLayout = "grid" | "stacked";
+type BusyProgress = {
+  detail: string;
+  step: number;
+  total: number;
+};
 
 const SCIENTIFIC_PALETTE = ["#003049", "#0077b6", "#0a9396", "#94d2bd", "#ee9b00", "#bb3e03", "#9b2226"] as const;
-const AUTO_PREVIEW_STEPS = new Set(["clean", "scale"]);
+const AUTO_PREVIEW_STEPS = new Set(["import", "clean", "scale"]);
 
 const STEPS = [
   { key: "import", pl: "Import", en: "Import" },
@@ -101,12 +106,12 @@ const LABELS = {
     analysisControls: "Panel analizy",
     cleanedSignalsTitle: "Sygnały po czyszczeniu",
     scaledSignalsTitle: "Sygnały po skalowaniu",
+    rawSignalsTitle: "Sygnały RAW (import)",
     medianKernel: "Siła filtru medianowego (okno)",
     medianFilterTitle: "Filtr medianowy",
     scalingModeTitle: "Skalowanie",
     segmentationSettingsTitle: "Segmentacja",
-    segmentWindow: "Window",
-    segmentPenalty: "Pen",
+    segmentWindow: "Okno (s)",
     analysisRequiresScaling: "Włącz skalowanie w kroku Skalowanie, aby uruchomić segmentację i analizę segmentową.",
     relativeTimeLabel: "rel.",
     medianKernelHint:
@@ -127,6 +132,11 @@ const LABELS = {
     rangeFrom: "Od (min)",
     rangeTo: "Do (min)",
     busy: "Trwa obliczanie...",
+    busyPreparing: "Przygotowanie żądania",
+    busyComputing: "Liczenie etapu",
+    busyFinishing: "Finalizacja odpowiedzi",
+    progressLabel: "Postęp",
+    importRawHint: "Po imporcie widzisz podgląd sygnału RAW. Przejście dalej uruchamia kolejne etapy.",
     nothingYet: "Brak wyników dla tego kroku.",
     next: "Dalej",
     back: "Wstecz",
@@ -134,10 +144,28 @@ const LABELS = {
     loadError: "Błąd",
     chooseFiles: "Wybierz pliki",
     segmentList: "Wykryte segmenty",
+    segmentType: "Typ",
+    segmentShared: "Wspólny",
+    segmentIndividual: "Indywidualny",
+    segmentContributors: "Aliasy",
+    signalSegmentationTitle: "Segmentacja per sygnał",
+    signalSegmentsTableTitle: "Segmenty sygnału",
+    signalPreviewChart: "Sygnał z segmentami",
+    segmentPreviewTitle: "Wykres segmentu",
+    signalCostDropChart: "Spadek kosztu",
+    signalBicChart: "Wykres BIC",
+    signalBestK: "Wybrane k",
+    signalElbowK: "elbow",
+    signalBicK: "BIC",
+    runFullAnalysis: "Automatyczna analiza",
     download: "Pobierz CSV",
     cleanStepHint: "W tym kroku stosowany jest filtr medianowy (medfilt).",
     signalColor: "Kolor",
-    autoPreviewHint: "Podgląd odświeża się automatycznie po zmianie parametrów."
+    autoPreviewHint: "Podgląd odświeża się automatycznie po zmianie parametrów.",
+    collapseSection: "Zwiń",
+    expandSection: "Rozwiń",
+    consensusChartTitle: "Konsensus grupowy (intensywność zmian)",
+    consensusLabel: "Konsensus"
   },
   en: {
     title: "GSR Interactive Analyzer",
@@ -189,12 +217,12 @@ const LABELS = {
     analysisControls: "Analysis controls",
     cleanedSignalsTitle: "Cleaned signals",
     scaledSignalsTitle: "Scaled signals",
+    rawSignalsTitle: "RAW signals (import)",
     medianKernel: "Median filter strength (window)",
     medianFilterTitle: "Median filter",
     scalingModeTitle: "Scaling",
     segmentationSettingsTitle: "Segmentation",
-    segmentWindow: "Window",
-    segmentPenalty: "Pen",
+    segmentWindow: "Window (s)",
     analysisRequiresScaling: "Enable scaling in the Scaling step to run segmentation and segment-based analysis.",
     relativeTimeLabel: "rel.",
     medianKernelHint:
@@ -215,6 +243,11 @@ const LABELS = {
     rangeFrom: "From (min)",
     rangeTo: "To (min)",
     busy: "Processing...",
+    busyPreparing: "Preparing request",
+    busyComputing: "Computing stage",
+    busyFinishing: "Finalizing response",
+    progressLabel: "Progress",
+    importRawHint: "After import you can review RAW signals. Moving forward computes next stages.",
     nothingYet: "No results for this step yet.",
     next: "Next",
     back: "Back",
@@ -222,10 +255,28 @@ const LABELS = {
     loadError: "Error",
     chooseFiles: "Choose files",
     segmentList: "Detected segments",
+    segmentType: "Type",
+    segmentShared: "Shared",
+    segmentIndividual: "Individual",
+    segmentContributors: "Aliases",
+    signalSegmentationTitle: "Per-signal segmentation",
+    signalSegmentsTableTitle: "Signal segments",
+    signalPreviewChart: "Signal with segments",
+    segmentPreviewTitle: "Segment chart",
+    signalCostDropChart: "Cost drop",
+    signalBicChart: "BIC chart",
+    signalBestK: "Selected k",
+    signalElbowK: "elbow",
+    signalBicK: "BIC",
+    runFullAnalysis: "Automatic analysis",
     download: "Download CSV",
     cleanStepHint: "This step applies median filtering (medfilt).",
     signalColor: "Color",
-    autoPreviewHint: "Preview refreshes automatically when parameters change."
+    autoPreviewHint: "Preview refreshes automatically when parameters change.",
+    collapseSection: "Collapse",
+    expandSection: "Expand",
+    consensusChartTitle: "Group consensus (change intensity)",
+    consensusLabel: "Consensus"
   }
 } as const;
 
@@ -304,7 +355,7 @@ function normalizeConfig(config?: Partial<PipelineConfig> | null): PipelineConfi
     ...defaultPipelineConfig(),
     ...config,
     signal_colors: config?.signal_colors ?? {},
-    scaling_enabled: config?.scaling_enabled ?? false
+    scaling_enabled: true
   };
 }
 
@@ -347,10 +398,13 @@ export default function App() {
 
   const [wizardStep, setWizardStep] = useState(0);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [busyProgress, setBusyProgress] = useState<BusyProgress | null>(null);
+  const [lastSegmentSignature, setLastSegmentSignature] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [autosaveState, setAutosaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const [editingDatasetId, setEditingDatasetId] = useState<string | null>(null);
   const [editingDatasetAlias, setEditingDatasetAlias] = useState("");
+  const [collapsedAnalysisSections, setCollapsedAnalysisSections] = useState<Record<string, boolean>>({});
 
   const minRange = 0;
   const maxRange = preview?.range.to ?? 100;
@@ -364,6 +418,15 @@ export default function App() {
     setProjects(loaded);
   };
 
+  const syncActiveProjectFromBackend = async (projectId: string) => {
+    const details = await getProject(projectId);
+    setActiveProject(details);
+    setSelectedAliases((previous) => {
+      const allowed = new Set(details.datasets.map((dataset) => dataset.alias));
+      return Array.from(new Set(previous.filter((alias) => allowed.has(alias))));
+    });
+  };
+
   const resetDerivedResults = () => {
     setPreview(null);
     setSegments(null);
@@ -371,6 +434,7 @@ export default function App() {
     setTrends(null);
     setExportData(null);
     setSelectedSegmentNumbers([]);
+    setLastSegmentSignature(null);
   };
 
   const openProject = async (projectId: string) => {
@@ -389,6 +453,7 @@ export default function App() {
   const goToDashboard = () => {
     setActiveProject(null);
     setBusyLabel(null);
+    setBusyProgress(null);
     setError(null);
     setEditingDatasetId(null);
     setEditingDatasetAlias("");
@@ -426,6 +491,8 @@ export default function App() {
     const timeout = window.setTimeout(async () => {
       try {
         await patchProject(activeProject.id, { pipeline_config: config });
+        await syncActiveProjectFromBackend(activeProject.id);
+        await refreshProjects();
         setAutosaveState("saved");
       } catch {
         setAutosaveState("error");
@@ -465,11 +532,53 @@ export default function App() {
   const currentStep = STEPS[wizardStep]?.key;
 
   const signalColors = useMemo(() => normalizeConfig(config).signal_colors, [config]);
-  const scalingEnabled = Boolean(config.scaling_enabled);
+  const scalingEnabled = true;
   const totalSignalCount = activeProject?.datasets.length ?? 0;
   const focusedSidebarLayout = currentStep === "clean" || currentStep === "scale" || currentStep === "analysis";
   const scalePreviewTitle = scalingEnabled ? t.scaledSignalsTitle : t.cleanedSignalsTitle;
-  const analysisActionsDisabled = !scalingEnabled;
+  const analysisActionsDisabled = Boolean(busyLabel);
+  const analysisSignature = useMemo(
+    () =>
+      JSON.stringify({
+        projectId: activeProject?.id ?? "",
+        aliases: filteredAliases,
+        config: {
+          median_kernel: config.median_kernel,
+          scaling_enabled: config.scaling_enabled,
+          scaling_method: config.scaling_method,
+          segment_width: config.segment_width,
+          cluster_tolerance_seconds: config.cluster_tolerance_seconds,
+          downsample_factor: config.downsample_factor,
+          time_range_from: config.time_range_from,
+          time_range_to: config.time_range_to
+        }
+      }),
+    [
+      activeProject?.id,
+      config.cluster_tolerance_seconds,
+      config.downsample_factor,
+      config.median_kernel,
+      config.scaling_enabled,
+      config.scaling_method,
+      config.segment_width,
+      config.time_range_from,
+      config.time_range_to,
+      filteredAliases
+    ]
+  );
+  const mainPanelBusy = Boolean(activeProject && busyProgress);
+
+  useEffect(() => {
+    if (!activeProject) {
+      return;
+    }
+    setSegments(null);
+    setCorrelations(null);
+    setTrends(null);
+    setExportData(null);
+    setSelectedSegmentNumbers([]);
+    setLastSegmentSignature(null);
+  }, [activeProject?.id, analysisSignature]);
 
   const toggleSelectedAlias = (alias: string, checked: boolean) => {
     setSelectedAliases((prev) => {
@@ -479,6 +588,16 @@ export default function App() {
       return prev.filter((value) => value !== alias);
     });
   };
+
+  const setBusyPhase = (detail: string, step: number, total = 3) => {
+    setBusyProgress({ detail, step, total });
+  };
+
+  const toggleAnalysisSection = (sectionKey: string) => {
+    setCollapsedAnalysisSections((prev) => ({ ...prev, [sectionKey]: !prev[sectionKey] }));
+  };
+
+  const isAnalysisSectionCollapsed = (sectionKey: string) => Boolean(collapsedAnalysisSections[sectionKey]);
 
   const createNewProject = async () => {
     if (!newProjectName.trim()) {
@@ -577,40 +696,104 @@ export default function App() {
     const timeout = window.setTimeout(async () => {
       setError(null);
       setBusyLabel(t.runPreview);
+      setBusyPhase(t.busyPreparing, 1);
       try {
+        setBusyPhase(t.busyComputing, 2);
         const payload = await previewPipeline(activeProject.id, {
           config,
           dataset_aliases: filteredAliases
         });
         setPreview(payload);
+        setBusyPhase(t.busyFinishing, 3);
       } catch (err) {
         setError((err as Error).message);
       } finally {
+        setBusyProgress(null);
         setBusyLabel(null);
       }
     }, 300);
 
     return () => window.clearTimeout(timeout);
-  }, [activeProject?.id, config, currentStep, filteredAliases, t.runPreview]);
+  }, [
+    activeProject?.id,
+    config,
+    currentStep,
+    filteredAliases,
+    t.busyComputing,
+    t.busyFinishing,
+    t.busyPreparing,
+    t.runPreview
+  ]);
 
-  const runSegmentation = async () => {
+  const runSegmentation = async (mode: "auto" | "manual" = "manual") => {
     if (!activeProject || filteredAliases.length === 0 || !scalingEnabled) {
       return;
     }
     setError(null);
-    setBusyLabel(t.runSegmentation);
+    const totalSteps = mode === "auto" ? 5 : 3;
+    setBusyLabel(mode === "auto" ? t.runFullAnalysis : t.runSegmentation);
+    setBusyPhase(t.busyPreparing, 1, totalSteps);
     try {
-      const payload = await analyzeSegments(activeProject.id, {
+      setBusyPhase(t.runSegmentation, 2, totalSteps);
+      const segmentPayload = await analyzeSegments(activeProject.id, {
         config,
         dataset_aliases: filteredAliases
       });
-      setSegments(payload);
+      setSegments(segmentPayload);
+      setLastSegmentSignature(analysisSignature);
+
+      if (mode === "manual") {
+        setCorrelations(null);
+        setTrends(null);
+        setExportData(null);
+        setBusyPhase(t.busyFinishing, 3, totalSteps);
+        return;
+      }
+
+      setBusyPhase(t.runCorrelations, 3, totalSteps);
+      const correlationPayload = await analyzeCorrelations(activeProject.id, {
+        config,
+        dataset_aliases: filteredAliases
+      });
+      setCorrelations(correlationPayload);
+
+      setBusyPhase(t.runTrends, 4, totalSteps);
+      const trendPayload = await analyzeTrends(activeProject.id, {
+        config,
+        dataset_aliases: filteredAliases
+      });
+      setTrends(trendPayload);
+
+      setBusyPhase(t.busyFinishing, 5, totalSteps);
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      setBusyProgress(null);
       setBusyLabel(null);
     }
   };
+
+  useEffect(() => {
+    if (!activeProject || currentStep !== "analysis" || analysisActionsDisabled || filteredAliases.length === 0) {
+      return;
+    }
+    if (lastSegmentSignature === analysisSignature) {
+      return;
+    }
+
+    const timeout = window.setTimeout(() => {
+      void runSegmentation("auto");
+    }, 180);
+
+    return () => window.clearTimeout(timeout);
+  }, [
+    activeProject?.id,
+    analysisActionsDisabled,
+    analysisSignature,
+    currentStep,
+    filteredAliases.length,
+    lastSegmentSignature
+  ]);
 
   const runCorrelations = async () => {
     if (!activeProject || filteredAliases.length === 0 || !scalingEnabled) {
@@ -618,15 +801,19 @@ export default function App() {
     }
     setError(null);
     setBusyLabel(t.runCorrelations);
+    setBusyPhase(t.busyPreparing, 1);
     try {
+      setBusyPhase(t.busyComputing, 2);
       const payload = await analyzeCorrelations(activeProject.id, {
         config,
         dataset_aliases: filteredAliases
       });
       setCorrelations(payload);
+      setBusyPhase(t.busyFinishing, 3);
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      setBusyProgress(null);
       setBusyLabel(null);
     }
   };
@@ -637,15 +824,19 @@ export default function App() {
     }
     setError(null);
     setBusyLabel(t.runTrends);
+    setBusyPhase(t.busyPreparing, 1);
     try {
+      setBusyPhase(t.busyComputing, 2);
       const payload = await analyzeTrends(activeProject.id, {
         config,
         dataset_aliases: filteredAliases
       });
       setTrends(payload);
+      setBusyPhase(t.busyFinishing, 3);
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      setBusyProgress(null);
       setBusyLabel(null);
     }
   };
@@ -656,16 +847,20 @@ export default function App() {
     }
     setError(null);
     setBusyLabel(t.runExport);
+    setBusyPhase(t.busyPreparing, 1);
     try {
+      setBusyPhase(t.busyComputing, 2);
       const payload = await exportSegments(activeProject.id, {
         config,
         dataset_aliases: filteredAliases,
         segment_numbers: selectedSegmentNumbers
       });
       setExportData(payload);
+      setBusyPhase(t.busyFinishing, 3);
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      setBusyProgress(null);
       setBusyLabel(null);
     }
   };
@@ -691,8 +886,10 @@ export default function App() {
     }
     setError(null);
     setBusyLabel(t.upload);
+    setBusyPhase(t.busyPreparing, 1);
 
     try {
+      setBusyPhase(t.busyComputing, 2);
       await uploadDatasets(
         activeProject.id,
         uploadDrafts.map((draft) => draft.file),
@@ -709,9 +906,11 @@ export default function App() {
       await patchProject(activeProject.id, { pipeline_config: nextConfig });
       setConfig(nextConfig);
       await openProject(activeProject.id);
+      setBusyPhase(t.busyFinishing, 3);
     } catch (err) {
       setError((err as Error).message);
     } finally {
+      setBusyProgress(null);
       setBusyLabel(null);
     }
   };
@@ -841,6 +1040,105 @@ export default function App() {
           <div className="plot-card overlay-span">
             <h4>{t.overlayTitle}</h4>
             <ReactECharts option={overlayOption} notMerge lazyUpdate style={{ width: "100%", height: 310 }} />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderRawPlots = () => {
+    if (!preview) {
+      return <p className="muted">{t.nothingYet}</p>;
+    }
+
+    const preparedDatasets = preview.datasets.map((dataset, index) => ({
+      alias: dataset.alias,
+      color: signalColors[dataset.alias] ?? colorByIndex(index),
+      points: dataset.raw
+    }));
+
+    const overlayOption: EChartsOption = {
+      animation: false,
+      backgroundColor: "#f8fcfb",
+      tooltip: {
+        trigger: "axis",
+        valueFormatter: (value) => (typeof value === "number" ? value.toFixed(4) : "")
+      },
+      legend: { top: 8, textStyle: { color: "#486581" } },
+      grid: { left: 58, right: 22, top: 58, bottom: 40 },
+      xAxis: {
+        type: "time",
+        axisLine: { lineStyle: { color: "#8ea8bb" } },
+        axisLabel: { color: "#486581" },
+        splitLine: { lineStyle: { color: "#dce8f0" } }
+      },
+      yAxis: {
+        type: "value",
+        name: "uS",
+        scale: true,
+        axisLine: { lineStyle: { color: "#8ea8bb" } },
+        axisLabel: { color: "#486581" },
+        splitLine: { lineStyle: { color: "#dce8f0" } },
+        nameTextStyle: { color: "#486581", fontWeight: 500 }
+      },
+      series: preparedDatasets.map((dataset) => ({
+        type: "line",
+        name: dataset.alias,
+        showSymbol: false,
+        sampling: "none",
+        lineStyle: { color: dataset.color, width: 1.8 },
+        data: dataset.points.map((point) => [point.x, point.y])
+      }))
+    };
+
+    return (
+      <div className="plot-grid plot-grid-compact signal-stack-grid">
+        {preparedDatasets.map((dataset) => {
+          const chartOption: EChartsOption = {
+            animation: false,
+            backgroundColor: "#f8fcfb",
+            tooltip: {
+              trigger: "axis",
+              valueFormatter: (value) => (typeof value === "number" ? value.toFixed(4) : "")
+            },
+            grid: { left: 58, right: 22, top: 22, bottom: 40 },
+            xAxis: {
+              type: "time",
+              axisLine: { lineStyle: { color: "#8ea8bb" } },
+              axisLabel: { color: "#486581" },
+              splitLine: { lineStyle: { color: "#dce8f0" } }
+            },
+            yAxis: {
+              type: "value",
+              name: "uS",
+              scale: true,
+              axisLine: { lineStyle: { color: "#8ea8bb" } },
+              axisLabel: { color: "#486581" },
+              splitLine: { lineStyle: { color: "#dce8f0" } },
+              nameTextStyle: { color: "#486581", fontWeight: 500 }
+            },
+            series: [
+              {
+                type: "line",
+                showSymbol: false,
+                sampling: "none",
+                lineStyle: { color: dataset.color, width: 1.9 },
+                data: dataset.points.map((point) => [point.x, point.y])
+              }
+            ]
+          };
+          return (
+            <div className="plot-card signal-stack-card" key={`raw-${dataset.alias}`}>
+              <h4>{dataset.alias}</h4>
+              <ReactECharts option={chartOption} notMerge lazyUpdate style={{ width: "100%", height: 285 }} />
+            </div>
+          );
+        })}
+
+        {preparedDatasets.length > 1 && (
+          <div className="plot-card overlay-span">
+            <h4>{t.overlayTitle}</h4>
+            <ReactECharts option={overlayOption} notMerge lazyUpdate style={{ width: "100%", height: 320 }} />
           </div>
         )}
       </div>
@@ -1012,6 +1310,407 @@ export default function App() {
       series
     };
   }, [scalingEnabled, segments, signalColors, visibleRangeFrom, visibleRangeTo]);
+
+  const buildSegmentPreviewChartOption = (startRelative: number, endRelative: number): EChartsOption | null => {
+    if (!segments) {
+      return null;
+    }
+
+    const segmentDuration = Math.max(endRelative - startRelative, 0);
+    const padding = segmentDuration > 0 ? Math.max(segmentDuration * 0.04, 0.03) : 0.05;
+    const xMin = Math.max(minRange, startRelative - padding);
+    const xMax = Math.min(maxRange, endRelative + padding);
+    const series: Array<Record<string, unknown>> = [];
+
+    segments.traces.forEach((trace, index) => {
+      const data = trace.x
+        .map((x, valueIndex) => [x, trace.y[valueIndex]])
+        .filter(
+          (point): point is [number, number] =>
+            typeof point[0] === "number" &&
+            typeof point[1] === "number" &&
+            point[0] >= startRelative &&
+            point[0] <= endRelative
+        );
+
+      if (data.length === 0) {
+        return;
+      }
+
+      series.push({
+        type: "line" as const,
+        name: trace.alias,
+        showSymbol: false,
+        sampling: "none",
+        lineStyle: { width: 2, color: signalColors[trace.alias] ?? colorByIndex(index) },
+        data
+      });
+    });
+
+    if (series.length === 0) {
+      return null;
+    }
+
+    series[0] = {
+      ...series[0],
+      markLine: {
+        silent: true,
+        symbol: ["none", "none"],
+        lineStyle: { color: "#9b2226", type: "dashed", width: 1 },
+        data: [{ xAxis: startRelative }, { xAxis: endRelative }]
+      }
+    };
+
+    return {
+      animation: false,
+      backgroundColor: "#f8fcfb",
+      tooltip: {
+        trigger: "axis",
+        valueFormatter: (value) => (typeof value === "number" ? value.toFixed(4) : "")
+      },
+      legend: { top: 8, textStyle: { color: "#486581" } },
+      grid: { left: 54, right: 22, top: 58, bottom: 40 },
+      xAxis: {
+        type: "value",
+        name: "min",
+        min: xMin,
+        max: Math.max(xMin + 0.01, xMax),
+        axisLine: { lineStyle: { color: "#8ea8bb" } },
+        axisLabel: { color: "#486581" },
+        splitLine: { lineStyle: { color: "#dce8f0" } }
+      },
+      yAxis: {
+        type: "value",
+        name: scalingEnabled ? "scaled" : "uS",
+        scale: true,
+        axisLine: { lineStyle: { color: "#8ea8bb" } },
+        axisLabel: { color: "#486581" },
+        splitLine: { lineStyle: { color: "#dce8f0" } }
+      },
+      series
+    };
+  };
+
+  const trendHeatmapOption = useMemo<EChartsOption | null>(() => {
+    if (!trends || trends.aliases.length === 0 || trends.segments.length === 0) {
+      return null;
+    }
+
+    const values = trends.segments
+      .flatMap((segment) => trends.aliases.map((alias) => Number(segment.trends[alias] ?? 0)))
+      .filter((value) => Number.isFinite(value));
+    const maxAbsValue = Math.max(...values.map((value) => Math.abs(value)), 0.001);
+
+    return {
+      animation: false,
+      backgroundColor: "#f8fcfb",
+      tooltip: {
+        position: "top",
+        formatter: (params) => {
+          if (Array.isArray(params)) {
+            return "";
+          }
+
+          const rawValue = Array.isArray((params as { value?: unknown[] }).value)
+            ? (params as { value: unknown[] }).value
+            : [];
+          const aliasIndex = typeof rawValue[0] === "number" ? rawValue[0] : -1;
+          const segmentIndex = typeof rawValue[1] === "number" ? rawValue[1] : -1;
+          const trendValue = typeof rawValue[2] === "number" ? rawValue[2] : null;
+          const segment = trends.segments[segmentIndex];
+          const alias = trends.aliases[aliasIndex];
+
+          if (!segment || !alias || trendValue === null) {
+            return "";
+          }
+
+          return [
+            alias,
+            `Segment ${segment.segment_no}`,
+            `${formatClockTime(segment.start_time, language)} - ${formatClockTime(segment.end_time, language)}`,
+            `${t.relativeTimeLabel} ${formatRelativeTime(segment.start_relative)} - ${formatRelativeTime(segment.end_relative)}`,
+            trendValue.toFixed(4)
+          ].join("<br/>");
+        }
+      },
+      grid: { left: 92, right: 20, top: 18, bottom: 88 },
+      xAxis: {
+        type: "category",
+        data: trends.aliases,
+        axisLabel: { rotate: 20, color: "#486581" },
+        axisLine: { lineStyle: { color: "#8ea8bb" } }
+      },
+      yAxis: {
+        type: "category",
+        data: trends.segments.map((segment) => `S${segment.segment_no}`),
+        axisLabel: { color: "#486581" },
+        axisLine: { lineStyle: { color: "#8ea8bb" } }
+      },
+      visualMap: {
+        min: -maxAbsValue,
+        max: maxAbsValue,
+        calculable: true,
+        orient: "horizontal",
+        left: "center",
+        bottom: 18,
+        inRange: { color: ["#264653", "#8ecae6", "#f7fbff", "#f4a261", "#9b2226"] }
+      },
+      series: [
+        {
+          type: "heatmap",
+          data: trends.segments.flatMap((segment, rowIndex) =>
+            trends.aliases.map((alias, colIndex) => [colIndex, rowIndex, Number(segment.trends[alias] ?? 0)])
+          ),
+          label: {
+            show: true,
+            color: "#13315c",
+            formatter: (params) =>
+              Array.isArray(params.value) && typeof params.value[2] === "number" ? params.value[2].toFixed(2) : ""
+          }
+        }
+      ]
+    };
+  }, [language, t.relativeTimeLabel, trends]);
+
+  const signalDiagnosticPanels = useMemo(() => {
+    if (!segments || !Array.isArray(segments.signal_diagnostics) || segments.signal_diagnostics.length === 0) {
+      return [];
+    }
+
+    return segments.signal_diagnostics.map((diagnostic, index) => {
+      const color = signalColors[diagnostic.alias] ?? colorByIndex(index);
+      const signalData = diagnostic.signal.x
+        .map((x, valueIndex) => [x, diagnostic.signal.y[valueIndex]])
+        .filter((point): point is [number, number] => typeof point[0] === "number" && typeof point[1] === "number");
+      const fallbackBoundaries = diagnostic.segments
+        .slice(0, -1)
+        .map((segment) => Number(segment.end_relative))
+        .filter((value) => Number.isFinite(value));
+      const boundaryTimesRaw = Array.isArray(diagnostic.boundary_times) ? diagnostic.boundary_times : fallbackBoundaries;
+      const boundaryTimes = boundaryTimesRaw
+        .map((value) => Number(value))
+        .filter((value) => Number.isFinite(value));
+
+      const testedK = Array.isArray(diagnostic.tested_k) ? diagnostic.tested_k : [];
+      const costPoints = testedK
+        .map((k, valueIndex) => [Number(k), Number(diagnostic.costs[valueIndex])])
+        .filter((point): point is [number, number] => Number.isFinite(point[0]) && Number.isFinite(point[1]));
+      const bicPoints = testedK
+        .map((k, valueIndex) => [Number(k), Number(diagnostic.bics[valueIndex])])
+        .filter((point): point is [number, number] => Number.isFinite(point[0]) && Number.isFinite(point[1]));
+
+      const kElbowRaw = Number(diagnostic.k_elbow);
+      const kBicRaw = Number(diagnostic.k_bic);
+      const selectedKRaw = Number(diagnostic.selected_k);
+      const kElbow = Number.isFinite(kElbowRaw) ? kElbowRaw : 1;
+      const kBic = Number.isFinite(kBicRaw) ? kBicRaw : 1;
+      const selectedK = Number.isFinite(selectedKRaw) ? selectedKRaw : kElbow;
+
+      const signalOption: EChartsOption = {
+        animation: false,
+        backgroundColor: "#f8fcfb",
+        tooltip: {
+          trigger: "axis",
+          valueFormatter: (value) => (typeof value === "number" ? value.toFixed(4) : "")
+        },
+        grid: { left: 52, right: 22, top: 24, bottom: 40 },
+        xAxis: {
+          type: "value",
+          name: "min",
+          min: visibleRangeFrom,
+          max: visibleRangeTo,
+          axisLine: { lineStyle: { color: "#8ea8bb" } },
+          axisLabel: { color: "#486581" },
+          splitLine: { lineStyle: { color: "#dce8f0" } }
+        },
+        yAxis: {
+          type: "value",
+          name: scalingEnabled ? "scaled" : "uS",
+          scale: true,
+          axisLine: { lineStyle: { color: "#8ea8bb" } },
+          axisLabel: { color: "#486581" },
+          splitLine: { lineStyle: { color: "#dce8f0" } }
+        },
+        series: [
+          {
+            type: "line",
+            showSymbol: false,
+            sampling: "none",
+            lineStyle: { width: 2, color },
+            markLine: {
+              silent: true,
+              symbol: ["none", "none"],
+              lineStyle: { color: "#9b2226", type: "dashed", width: 1 },
+              data: boundaryTimes.map((point) => ({ xAxis: point }))
+            },
+            data: signalData
+          }
+        ]
+      };
+
+      const costOption: EChartsOption = {
+        animation: false,
+        backgroundColor: "#f8fcfb",
+        tooltip: {
+          trigger: "axis",
+          valueFormatter: (value) => (typeof value === "number" ? value.toFixed(6) : "")
+        },
+        grid: { left: 52, right: 22, top: 24, bottom: 40 },
+        xAxis: {
+          type: "value",
+          name: "k",
+          min: 1,
+          max: 20,
+          axisLine: { lineStyle: { color: "#8ea8bb" } },
+          axisLabel: { color: "#486581", formatter: (value: number) => `${Math.round(value)}` },
+          splitLine: { lineStyle: { color: "#dce8f0" } }
+        },
+        yAxis: {
+          type: "value",
+          name: "cost",
+          scale: true,
+          axisLine: { lineStyle: { color: "#8ea8bb" } },
+          axisLabel: { color: "#486581" },
+          splitLine: { lineStyle: { color: "#dce8f0" } }
+        },
+        series: [
+          {
+            type: "line",
+            showSymbol: true,
+            symbolSize: 6,
+            lineStyle: { width: 2, color: "#005f73" },
+            itemStyle: { color: "#005f73" },
+            markLine: {
+              silent: true,
+              symbol: ["none", "none"],
+              lineStyle: { color: "#005f73", type: "dashed", width: 1 },
+              label: { formatter: `${kElbow}` },
+              data: [{ xAxis: kElbow }]
+            },
+            data: costPoints
+          }
+        ]
+      };
+
+      const bicOption: EChartsOption = {
+        animation: false,
+        backgroundColor: "#f8fcfb",
+        tooltip: {
+          trigger: "axis",
+          valueFormatter: (value) => (typeof value === "number" ? value.toFixed(6) : "")
+        },
+        grid: { left: 52, right: 22, top: 24, bottom: 40 },
+        xAxis: {
+          type: "value",
+          name: "k",
+          min: 1,
+          max: 20,
+          axisLine: { lineStyle: { color: "#8ea8bb" } },
+          axisLabel: { color: "#486581", formatter: (value: number) => `${Math.round(value)}` },
+          splitLine: { lineStyle: { color: "#dce8f0" } }
+        },
+        yAxis: {
+          type: "value",
+          name: "BIC",
+          scale: true,
+          axisLine: { lineStyle: { color: "#8ea8bb" } },
+          axisLabel: { color: "#486581" },
+          splitLine: { lineStyle: { color: "#dce8f0" } }
+        },
+        series: [
+          {
+            type: "line",
+            showSymbol: true,
+            symbolSize: 6,
+            lineStyle: { width: 2, color: "#bb3e03" },
+            itemStyle: { color: "#bb3e03" },
+            markLine: {
+              silent: true,
+              symbol: ["none", "none"],
+              lineStyle: { color: "#bb3e03", type: "dashed", width: 1 },
+              label: { formatter: `${kBic}` },
+              data: [{ xAxis: kBic }]
+            },
+            data: bicPoints
+          }
+        ]
+      };
+
+      return {
+        alias: diagnostic.alias,
+        selectedK,
+        kElbow,
+        kBic,
+        segments: diagnostic.segments,
+        signalOption,
+        costOption,
+        bicOption,
+      };
+    });
+  }, [scalingEnabled, segments, signalColors, visibleRangeFrom, visibleRangeTo]);
+
+  const consensusChartOption = useMemo<EChartsOption | null>(() => {
+    if (!segments?.consensus_chart || segments.consensus_chart.x.length === 0) {
+      return null;
+    }
+    const chart = segments.consensus_chart;
+
+    const aliasSeriesList: Array<Record<string, unknown>> = chart.per_alias.map((entry, index) => ({
+      type: "line" as const,
+      name: entry.alias,
+      showSymbol: false,
+      sampling: "none",
+      lineStyle: { width: 1.2, color: signalColors[entry.alias] ?? colorByIndex(index), opacity: 0.55 },
+      data: chart.x.map((xVal, i) => [xVal, entry.y[i]])
+    }));
+
+    const consensusSeries: Record<string, unknown> = {
+      type: "line" as const,
+      name: t.consensusLabel,
+      showSymbol: false,
+      sampling: "none",
+      z: 10,
+      lineStyle: { width: 3.5, color: "#13315c" },
+      markLine: chart.breakpoint_times.length > 0
+        ? {
+            silent: true,
+            symbol: ["none", "none"],
+            lineStyle: { color: "#9b2226", type: "dashed", width: 1 },
+            data: chart.breakpoint_times.map((val) => ({ xAxis: val }))
+          }
+        : undefined,
+      data: chart.x.map((xVal, i) => [xVal, chart.consensus[i]])
+    };
+
+    return {
+      animation: false,
+      backgroundColor: "#f8fcfb",
+      tooltip: {
+        trigger: "axis",
+        valueFormatter: (value) => (typeof value === "number" ? value.toFixed(4) : "")
+      },
+      legend: { top: 8, textStyle: { color: "#486581" } },
+      grid: { left: 54, right: 22, top: 58, bottom: 40 },
+      xAxis: {
+        type: "value",
+        name: "min",
+        min: visibleRangeFrom,
+        max: visibleRangeTo,
+        axisLine: { lineStyle: { color: "#8ea8bb" } },
+        axisLabel: { color: "#486581" },
+        splitLine: { lineStyle: { color: "#dce8f0" } }
+      },
+      yAxis: {
+        type: "value",
+        name: "intensity",
+        scale: true,
+        axisLine: { lineStyle: { color: "#8ea8bb" } },
+        axisLabel: { color: "#486581" },
+        splitLine: { lineStyle: { color: "#dce8f0" } }
+      },
+      series: [...aliasSeriesList, consensusSeries]
+    };
+  }, [segments, signalColors, t.consensusLabel, visibleRangeFrom, visibleRangeTo]);
 
   return (
     <div className="app-shell">
@@ -1226,28 +1925,6 @@ export default function App() {
 
                   <div className="control-group">
                     <div className="control-heading">
-                      <h4>{t.scalingModeTitle}</h4>
-                      <InfoTip content={t.scalingStepHint} label={t.infoAriaLabel} />
-                    </div>
-                    <div className="control-action-stack">
-                      <span className={`state-badge${scalingEnabled ? " is-active" : ""}`}>
-                        {scalingEnabled ? t.scalingActive : t.scalingInactive}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateConfig({
-                            scaling_enabled: !scalingEnabled
-                          })
-                        }
-                      >
-                        {scalingEnabled ? t.undoScaling : t.applyScaling}
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="control-group">
-                    <div className="control-heading">
                       <h4>{t.downsampleFactor}</h4>
                       <InfoTip content={t.scaleDownsampleHint} label={t.infoAriaLabel} />
                     </div>
@@ -1260,9 +1937,8 @@ export default function App() {
                         <input
                           type="range"
                           min={1}
-                          max={30}
+                          max={500}
                           step={1}
-                          disabled={!scalingEnabled}
                           value={Math.max(1, config.downsample_factor)}
                           onChange={(event) => updateConfig({ downsample_factor: Number(event.target.value) })}
                         />
@@ -1270,9 +1946,8 @@ export default function App() {
                           className="range-value-input"
                           type="number"
                           min={1}
-                          max={30}
+                          max={500}
                           step={1}
-                          disabled={!scalingEnabled}
                           value={Math.max(1, config.downsample_factor)}
                           onChange={(event) => updateConfig({ downsample_factor: Number(event.target.value) })}
                         />
@@ -1321,21 +1996,6 @@ export default function App() {
                           onChange={(event) => updateConfig({ segment_width: Number(event.target.value) })}
                         />
                       </label>
-                      <label className="slider-control">
-                        <div className="slider-label-row">
-                          <span>{t.segmentPenalty}</span>
-                          <strong className="control-value">{config.segment_pen.toFixed(1)}</strong>
-                        </div>
-                        <input
-                          type="number"
-                          min={0}
-                          step={0.1}
-                          disabled={analysisActionsDisabled}
-                          value={config.segment_pen}
-                          onChange={(event) => updateConfig({ segment_pen: Number(event.target.value) })}
-                        />
-                      </label>
-                      {analysisActionsDisabled && <p className="parameter-hint">{t.analysisRequiresScaling}</p>}
                     </div>
                   </div>
                 </div>
@@ -1358,7 +2018,25 @@ export default function App() {
             )}
           </aside>
 
-          <section className="main-panel">
+          <section className={`main-panel${mainPanelBusy ? " is-busy" : ""}`} aria-busy={mainPanelBusy}>
+            {mainPanelBusy && busyProgress && (
+              <div className="main-panel-overlay" role="status" aria-live="polite">
+                <div className="main-panel-overlay-card">
+                  <span className="overlay-spinner" aria-hidden="true" />
+                  <h4>{busyLabel ?? t.busy}</h4>
+                  <p>{busyProgress.detail}</p>
+                  <div className="overlay-progress-track">
+                    <span
+                      className="overlay-progress-value"
+                      style={{ width: `${Math.round((busyProgress.step / busyProgress.total) * 100)}%` }}
+                    />
+                  </div>
+                  <small>
+                    {t.progressLabel}: {busyProgress.step}/{busyProgress.total}
+                  </small>
+                </div>
+              </div>
+            )}
             <div className="stepper card">
               {STEPS.map((step, index) => (
                 <button
@@ -1517,6 +2195,18 @@ export default function App() {
                       );
                     })}
                   </ul>
+
+                  {activeProject.datasets.length > 0 && (
+                    <div className="stack">
+                      <div className="clean-plots-header">
+                        <div>
+                          <h4>{t.rawSignalsTitle}</h4>
+                          <p className="muted">{t.importRawHint}</p>
+                        </div>
+                      </div>
+                      {renderRawPlots()}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1560,9 +2250,7 @@ export default function App() {
                 <div className="stack">
                   <p className="muted">{t.analysisStepHint}</p>
 
-                  {!scalingEnabled && <p className="parameter-hint">{t.analysisRequiresScaling}</p>}
-
-                  <button onClick={runSegmentation} disabled={analysisActionsDisabled}>
+                  <button onClick={() => void runSegmentation("manual")} disabled={analysisActionsDisabled}>
                     {t.runSegmentation}
                   </button>
 
@@ -1571,132 +2259,280 @@ export default function App() {
                       {segmentChartOption && (
                         <ReactECharts option={segmentChartOption} notMerge lazyUpdate style={{ width: "100%", height: 380 }} />
                       )}
-                      <h4>{t.segmentList}</h4>
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>#</th>
-                            <th>from</th>
-                            <th>to</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {segments.segments.map((segment) => (
-                            <tr key={segment.segment_no}>
-                              <td>{segment.segment_no}</td>
-                              <td>{renderTimeCell(segment.start_time, segment.start_relative)}</td>
-                              <td>{renderTimeCell(segment.end_time, segment.end_relative)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+                      <div className="analysis-section">
+                        <div className="analysis-section-header">
+                          <h4>{t.segmentList}</h4>
+                          <button
+                            type="button"
+                            className="analysis-section-toggle"
+                            onClick={() => toggleAnalysisSection("detectedSegments")}
+                          >
+                            {isAnalysisSectionCollapsed("detectedSegments") ? t.expandSection : t.collapseSection}
+                          </button>
+                        </div>
+                        {!isAnalysisSectionCollapsed("detectedSegments") && (
+                          <table>
+                            <thead>
+                              <tr>
+                                <th>#</th>
+                                <th>from</th>
+                                <th>to</th>
+                                <th>{t.segmentType}</th>
+                                <th>{t.segmentContributors}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {segments.segments.map((segment) => {
+                                const reason = segment.segment_reason;
+                                const contributors = Array.isArray(reason?.source_aliases) ? reason.source_aliases.join(", ") : "-";
+                                const segmentType =
+                                  Array.isArray(reason?.source_aliases) && reason.source_aliases.length > 1
+                                    ? t.segmentShared
+                                    : t.segmentIndividual;
+                                return (
+                                  <tr key={segment.segment_no}>
+                                    <td>{segment.segment_no}</td>
+                                    <td>{renderTimeCell(segment.start_time, segment.start_relative)}</td>
+                                    <td>{renderTimeCell(segment.end_time, segment.end_relative)}</td>
+                                    <td>{segmentType}</td>
+                                    <td>{contributors}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        )}
+                      </div>
+                      {signalDiagnosticPanels.length > 0 && (
+                        <div className="analysis-section stack">
+                          <div className="analysis-section-header">
+                            <h4>{t.signalSegmentationTitle}</h4>
+                            <button
+                              type="button"
+                              className="analysis-section-toggle"
+                              onClick={() => toggleAnalysisSection("signalSegmentation")}
+                            >
+                              {isAnalysisSectionCollapsed("signalSegmentation") ? t.expandSection : t.collapseSection}
+                            </button>
+                          </div>
+                          {!isAnalysisSectionCollapsed("signalSegmentation") && (
+                            <div className="signal-diagnostic-grid">
+                              {signalDiagnosticPanels.map((panel) => (
+                                <div className="plot-card signal-diagnostic-card" key={`signal-diagnostic-${panel.alias}`}>
+                                  <div className="signal-diagnostic-header">
+                                    <h4>{panel.alias}</h4>
+                                    <p className="muted">
+                                      {t.signalBestK}: {panel.selectedK} | {t.signalElbowK}: {panel.kElbow} | {t.signalBicK}: {panel.kBic}
+                                    </p>
+                                  </div>
+                                  <div className="signal-diagnostic-charts">
+                                    <div className="signal-diagnostic-chart-card">
+                                      <h5>{t.signalPreviewChart}</h5>
+                                      <ReactECharts
+                                        option={panel.signalOption}
+                                        notMerge
+                                        lazyUpdate
+                                        style={{ width: "100%", height: 240 }}
+                                      />
+                                    </div>
+                                    <div className="signal-diagnostic-chart-card">
+                                      <h5>{t.signalCostDropChart}</h5>
+                                      <ReactECharts
+                                        option={panel.costOption}
+                                        notMerge
+                                        lazyUpdate
+                                        style={{ width: "100%", height: 220 }}
+                                      />
+                                    </div>
+                                    <div className="signal-diagnostic-chart-card">
+                                      <h5>{t.signalBicChart}</h5>
+                                      <ReactECharts
+                                        option={panel.bicOption}
+                                        notMerge
+                                        lazyUpdate
+                                        style={{ width: "100%", height: 220 }}
+                                      />
+                                    </div>
+                                  </div>
+                                  <h5>{t.signalSegmentsTableTitle}</h5>
+                                  <table>
+                                    <thead>
+                                      <tr>
+                                        <th>#</th>
+                                        <th>from</th>
+                                        <th>to</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {panel.segments.map((segment) => (
+                                        <tr key={`${panel.alias}-segment-${segment.segment_no}`}>
+                                          <td>{segment.segment_no}</td>
+                                          <td>{renderTimeCell(segment.start_time, segment.start_relative)}</td>
+                                          <td>{renderTimeCell(segment.end_time, segment.end_relative)}</td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                          {consensusChartOption && (
+                            <div className="analysis-section">
+                              <div className="analysis-section-header">
+                                <h4>{t.consensusChartTitle}</h4>
+                                <button
+                                  type="button"
+                                  className="analysis-section-toggle"
+                                  onClick={() => toggleAnalysisSection("consensusChart")}
+                                >
+                                  {isAnalysisSectionCollapsed("consensusChart") ? t.expandSection : t.collapseSection}
+                                </button>
+                              </div>
+                              {!isAnalysisSectionCollapsed("consensusChart") && (
+                                <ReactECharts
+                                  option={consensusChartOption}
+                                  notMerge
+                                  lazyUpdate
+                                  style={{ width: "100%", height: 340 }}
+                                />
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </>
                   ) : (
                     <p className="muted">{t.nothingYet}</p>
                   )}
 
-                  <div className="plot-card">
-                    <button onClick={runCorrelations} disabled={analysisActionsDisabled}>
-                      {t.runCorrelations}
-                    </button>
-                    {correlations ? (
-                      <>
-                        <ReactECharts
-                          option={buildHeatmapOption(correlations.global_matrix, correlations.aliases)}
-                          notMerge
-                          lazyUpdate
-                          style={{ width: "100%", height: 440 }}
-                        />
-                        {correlations.per_segment.map((segment) => (
-                          <div className="plot-card" key={`corr-segment-${segment.segment_no}`}>
-                            <h4>Segment {segment.segment_no}</h4>
-                            {renderRangeSummary(
-                              segment.start_time,
-                              segment.end_time,
+                  <div className="plot-card analysis-section">
+                    <div className="analysis-section-header">
+                      <button onClick={runCorrelations} disabled={analysisActionsDisabled}>
+                        {t.runCorrelations}
+                      </button>
+                      <button
+                        type="button"
+                        className="analysis-section-toggle"
+                        onClick={() => toggleAnalysisSection("correlations")}
+                      >
+                        {isAnalysisSectionCollapsed("correlations") ? t.expandSection : t.collapseSection}
+                      </button>
+                    </div>
+                    {!isAnalysisSectionCollapsed("correlations") &&
+                      (correlations ? (
+                        <>
+                          <ReactECharts
+                            option={buildHeatmapOption(correlations.global_matrix, correlations.aliases)}
+                            notMerge
+                            lazyUpdate
+                            style={{ width: "100%", height: 440 }}
+                          />
+                          {correlations.per_segment.map((segment) => {
+                            const segmentPreviewOption = buildSegmentPreviewChartOption(
                               segment.start_relative,
                               segment.end_relative
-                            )}
-                            <ReactECharts
-                              option={buildHeatmapOption(segment.matrix, correlations.aliases)}
-                              notMerge
-                              lazyUpdate
-                              style={{ width: "100%", height: 360 }}
-                            />
+                            );
+
+                            return (
+                              <div className="plot-card analysis-section" key={`corr-segment-${segment.segment_no}`}>
+                                <h4>Segment {segment.segment_no}</h4>
+                                {renderRangeSummary(
+                                  segment.start_time,
+                                  segment.end_time,
+                                  segment.start_relative,
+                                  segment.end_relative
+                                )}
+                                <ReactECharts
+                                  option={buildHeatmapOption(segment.matrix, correlations.aliases)}
+                                  notMerge
+                                  lazyUpdate
+                                  style={{ width: "100%", height: 360 }}
+                                />
+                                {segmentPreviewOption && (
+                                  <div className="signal-diagnostic-chart-card">
+                                    <h5>{t.segmentPreviewTitle}</h5>
+                                    <ReactECharts
+                                      option={segmentPreviewOption}
+                                      notMerge
+                                      lazyUpdate
+                                      style={{ width: "100%", height: 240 }}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </>
+                      ) : (
+                        <p className="muted">{t.nothingYet}</p>
+                      ))}
+                  </div>
+
+                  <div className="plot-card analysis-section">
+                    <div className="analysis-section-header">
+                      <button onClick={runTrends} disabled={analysisActionsDisabled}>
+                        {t.runTrends}
+                      </button>
+                      <button type="button" className="analysis-section-toggle" onClick={() => toggleAnalysisSection("trends")}>
+                        {isAnalysisSectionCollapsed("trends") ? t.expandSection : t.collapseSection}
+                      </button>
+                    </div>
+                    {!isAnalysisSectionCollapsed("trends") &&
+                      (trends ? (
+                        trendHeatmapOption ? (
+                          <ReactECharts option={trendHeatmapOption} notMerge lazyUpdate style={{ width: "100%", height: 440 }} />
+                        ) : (
+                          <p className="muted">{t.nothingYet}</p>
+                        )
+                      ) : (
+                        <p className="muted">{t.nothingYet}</p>
+                      ))}
+                  </div>
+
+                  <div className="plot-card analysis-section">
+                    <div className="analysis-section-header">
+                      <button onClick={runExport} disabled={analysisActionsDisabled || selectedSegmentNumbers.length === 0}>
+                        {t.runExport}
+                      </button>
+                      <button type="button" className="analysis-section-toggle" onClick={() => toggleAnalysisSection("export")}>
+                        {isAnalysisSectionCollapsed("export") ? t.expandSection : t.collapseSection}
+                      </button>
+                    </div>
+                    {!isAnalysisSectionCollapsed("export") && (
+                      <>
+                        {segments ? (
+                          <div className="chips">
+                            {segments.segments.map((segment) => {
+                              const checked = selectedSegmentNumbers.includes(segment.segment_no);
+                              return (
+                                <label key={segment.segment_no} className="chip-input">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={(event) => {
+                                      setSelectedSegmentNumbers((prev) =>
+                                        event.target.checked
+                                          ? [...prev, segment.segment_no]
+                                          : prev.filter((value) => value !== segment.segment_no)
+                                      );
+                                    }}
+                                  />
+                                  Segment {segment.segment_no}
+                                </label>
+                              );
+                            })}
                           </div>
-                        ))}
+                        ) : (
+                          <p className="muted">{language === "pl" ? "Najpierw uruchom segmentację." : "Run segmentation first."}</p>
+                        )}
+
+                        {exportData && (
+                          <a className="download-link" href={`${API_BASE}${exportData.download_url}`} target="_blank" rel="noreferrer">
+                            {t.download}: {exportData.filename} ({exportData.row_count})
+                          </a>
+                        )}
                       </>
-                    ) : (
-                      <p className="muted">{t.nothingYet}</p>
-                    )}
-                  </div>
-
-                  <div className="plot-card">
-                    <button onClick={runTrends} disabled={analysisActionsDisabled}>
-                      {t.runTrends}
-                    </button>
-                    {trends ? (
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>segment</th>
-                            <th>range</th>
-                            {trends.aliases.map((alias) => (
-                              <th key={alias}>{alias}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {trends.segments.map((segment) => (
-                            <tr key={segment.segment_no}>
-                              <td>{segment.segment_no}</td>
-                              <td>{renderRangeSummary(segment.start_time, segment.end_time, segment.start_relative, segment.end_relative)}</td>
-                              {trends.aliases.map((alias) => (
-                                <td key={`${segment.segment_no}-${alias}`}>{segment.trends[alias].toFixed(4)}</td>
-                              ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    ) : (
-                      <p className="muted">{t.nothingYet}</p>
-                    )}
-                  </div>
-
-                  <div className="plot-card">
-                    {segments ? (
-                      <div className="chips">
-                        {segments.segments.map((segment) => {
-                          const checked = selectedSegmentNumbers.includes(segment.segment_no);
-                          return (
-                            <label key={segment.segment_no} className="chip-input">
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={(event) => {
-                                  setSelectedSegmentNumbers((prev) =>
-                                    event.target.checked
-                                      ? [...prev, segment.segment_no]
-                                      : prev.filter((value) => value !== segment.segment_no)
-                                  );
-                                }}
-                              />
-                              Segment {segment.segment_no}
-                            </label>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <p className="muted">{language === "pl" ? "Najpierw uruchom segmentację." : "Run segmentation first."}</p>
-                    )}
-
-                    <button onClick={runExport} disabled={analysisActionsDisabled || selectedSegmentNumbers.length === 0}>
-                      {t.runExport}
-                    </button>
-
-                    {exportData && (
-                      <a className="download-link" href={`${API_BASE}${exportData.download_url}`} target="_blank" rel="noreferrer">
-                        {t.download}: {exportData.filename} ({exportData.row_count})
-                      </a>
                     )}
                   </div>
                 </div>
@@ -1718,12 +2554,6 @@ export default function App() {
         </main>
       )}
 
-      {(busyLabel || error) && (
-        <footer className="status-bar">
-          {busyLabel ? `${t.busy} ${busyLabel}` : null}
-          {error ? ` ${t.loadError}: ${error}` : null}
-        </footer>
-      )}
     </div>
   );
 }

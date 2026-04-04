@@ -10,9 +10,9 @@ class PipelineConfig(BaseModel):
     median_kernel: int = 0
     scaling_enabled: bool = False
     scaling_method: Literal["minmax"] = "minmax"
-    segment_width: int = 5
-    segment_pen: float = 0.5
-    downsample_factor: int = 1
+    segment_width: int = 30
+    cluster_tolerance_seconds: float = 15.0
+    downsample_factor: int = 100
     time_range_from: float | None = None
     time_range_to: float | None = None
     signal_colors: dict[str, str] = Field(default_factory=dict)

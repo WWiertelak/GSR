@@ -127,6 +127,83 @@ button:disabled {
 
 .main-panel {
   min-width: 0;
+  position: relative;
+}
+
+.main-panel.is-busy > * {
+  pointer-events: none;
+  filter: grayscale(0.28);
+  opacity: 0.48;
+}
+
+.main-panel-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius);
+  background: rgba(241, 247, 245, 0.8);
+  backdrop-filter: blur(1px);
+}
+
+.main-panel-overlay-card {
+  width: min(390px, calc(100% - 2rem));
+  display: grid;
+  gap: 0.55rem;
+  justify-items: center;
+  text-align: center;
+  padding: 1rem 1.1rem;
+  border: 1px solid #bfd1db;
+  border-radius: 14px;
+  background: #ffffff;
+  box-shadow: 0 18px 34px rgba(16, 42, 67, 0.12);
+}
+
+.main-panel-overlay-card h4 {
+  margin: 0;
+}
+
+.main-panel-overlay-card p {
+  margin: 0;
+  color: var(--ink-soft);
+}
+
+.overlay-spinner {
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 999px;
+  border: 2px solid #c8d9e2;
+  border-top-color: var(--accent-dark);
+  animation: spin 900ms linear infinite;
+}
+
+.overlay-progress-track {
+  width: 100%;
+  height: 0.5rem;
+  border-radius: 999px;
+  background: #e6eff2;
+  overflow: hidden;
+}
+
+.overlay-progress-value {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(145deg, var(--accent), var(--accent-dark));
+  transition: width 180ms ease;
+}
+
+.main-panel-overlay-card small {
+  color: var(--ink-soft);
+  font-family: "IBM Plex Mono", monospace;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .card {
@@ -217,6 +294,78 @@ button:disabled {
 
 .signal-stack-card h4 {
   margin-bottom: 0.45rem;
+}
+
+.signal-diagnostic-grid {
+  display: grid;
+  gap: 0.8rem;
+  grid-template-columns: 1fr;
+}
+
+.signal-diagnostic-card {
+  padding: 0.8rem 0.9rem;
+  background: linear-gradient(180deg, #fbfefe, #f2f9f8);
+}
+
+.signal-diagnostic-header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.45rem 0.8rem;
+  margin-bottom: 0.45rem;
+}
+
+.signal-diagnostic-header p {
+  margin: 0;
+}
+
+.signal-diagnostic-charts {
+  display: grid;
+  gap: 0.65rem;
+  grid-template-columns: 1fr;
+}
+
+.signal-diagnostic-chart-card {
+  border: 1px solid rgba(72, 101, 129, 0.2);
+  border-radius: 10px;
+  padding: 0.5rem;
+  background: #ffffff;
+}
+
+.signal-diagnostic-chart-card h5 {
+  margin: 0 0 0.35rem;
+  color: var(--ink-soft);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.analysis-section {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.analysis-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.7rem;
+  flex-wrap: wrap;
+}
+
+.analysis-section-header h4 {
+  margin: 0;
+}
+
+.analysis-section-toggle {
+  border: 1px solid #bfd1db;
+  border-radius: 999px;
+  padding: 0.3rem 0.65rem;
+  background: #eef4f7;
+  color: var(--ink);
+}
+
+.analysis-section-toggle:hover {
+  background: #e3edf2;
 }
 
 .project-list,
@@ -859,19 +1008,6 @@ td {
   background: linear-gradient(145deg, #ca6702, #bb3e03);
   border-radius: 10px;
   padding: 0.5rem 0.75rem;
-}
-
-.status-bar {
-  position: sticky;
-  bottom: 0.8rem;
-  margin-top: 1rem;
-  border: 1px solid #efc3b3;
-  border-radius: 12px;
-  background: #fff4ef;
-  padding: 0.6rem 0.8rem;
-  color: #8c2f02;
-  font-family: "IBM Plex Mono", monospace;
-  font-size: 0.87rem;
 }
 
 @media (max-width: 1060px) {
