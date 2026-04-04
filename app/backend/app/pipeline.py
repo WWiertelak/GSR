@@ -12,7 +12,7 @@ try:
 except ImportError:  # pragma: no cover - optional dependency fallback
     KneeLocator = None
 from scipy.ndimage import gaussian_filter1d
-from scipy.signal import butter, filtfilt, find_peaks, medfilt
+from scipy.signal import butter, decimate, filtfilt, find_peaks, medfilt
 from sklearn.preprocessing import MinMaxScaler
 
 from .parser import load_esense_csv
@@ -104,10 +104,7 @@ def _downsample_indexes(signal_len: int, factor: int) -> np.ndarray:
     if factor <= 1:
         return np.arange(signal_len, dtype=int)
 
-    indexes = np.arange(0, signal_len, factor, dtype=int)
-    if indexes[-1] != signal_len - 1:
-        indexes = np.append(indexes, signal_len - 1)
-    return indexes
+    return np.arange(0, signal_len, factor, dtype=int)
 
 
 def _detect_outliers_pilot(values: np.ndarray) -> np.ndarray:
@@ -683,22 +680,32 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
 
     merged_decimated = pd.DataFrame(
         {
-            # Analysis should see the exact post-scaling samples, only at a lower density.
+            # Keep time/marker anchored to regularly sampled source points.
             "time": merged["relative_time"].iloc[downsampled_indexes].to_numpy(dtype=float),
             "marker": merged["marker"].iloc[downsampled_indexes].astype(str).to_numpy(),
         }
     )
     for alias in aliases:
-        merged_decimated[f"microsiemens_{alias}"] = (
-            merged[f"microsiemens_{alias}"].iloc[downsampled_indexes].to_numpy(dtype=float)
-        )
+        signal = merged[f"microsiemens_{alias}"].to_numpy(dtype=float)
+        if factor > 1:
+            try:
+                decimated_signal = decimate(signal, factor, zero_phase=True).astype(float)
+            except ValueError:
+                decimated_signal = signal[downsampled_indexes]
+        else:
+            decimated_signal = signal[downsampled_indexes]
+
+        # Keep lengths aligned even if scipy returns an unexpected size.
+        if decimated_signal.shape[0] != downsampled_indexes.shape[0]:
+            decimated_signal = signal[downsampled_indexes]
+        merged_decimated[f"microsiemens_{alias}"] = decimated_signal
 
     step_seconds = _estimate_step_seconds(merged_decimated["time"].to_numpy(dtype=float))
     segment_width_seconds = float(max(1, int(config.segment_width)))
     window_samples = max(2, int(np.ceil(segment_width_seconds / max(step_seconds, 1e-9))))
 
-    min_peak_distance_seconds = segment_width_seconds / 2.0
-    min_segment_seconds = segment_width_seconds / 3.0
+    min_peak_distance_seconds = segment_width_seconds
+    min_segment_seconds = segment_width_seconds
 
     alias_breakpoints: dict[str, list[int]] = {}
     alias_curves: dict[str, np.ndarray] = {}

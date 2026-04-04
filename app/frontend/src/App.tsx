@@ -99,7 +99,7 @@ const LABELS = {
     scalingStepHint: "Po włączeniu skalowania segmentacja działa na skali względnej (0..1).",
     downsampleFactor: "Downsampling",
     scaleDownsampleHint:
-      "Downsampling jest aktywny tylko gdy skalowanie jest włączone. Przy wyłączonym skalowaniu analiza używa pełnej rozdzielczości.",
+      "Downsampling zmniejsza liczbę próbek sygnału przez podany współczynnik (np. 10 = co 10-ta próbka). Przyspiesza segmentację i wizualizację przy zachowaniu ogólnego kształtu. Przy współczynniku 1 analiza używa pełnej rozdzielczości.",
     overlayTitle: "Nałożenie sygnałów",
     cleanControls: "Panel czyszczenia",
     scaleControls: "Panel skalowania",
@@ -107,7 +107,7 @@ const LABELS = {
     cleanedSignalsTitle: "Sygnały po czyszczeniu",
     scaledSignalsTitle: "Sygnały po skalowaniu",
     rawSignalsTitle: "Sygnały RAW (import)",
-    medianKernel: "Siła filtru medianowego (okno)",
+    medianKernel: "Rozmiar okna (próbki)",
     medianFilterTitle: "Filtr medianowy",
     scalingModeTitle: "Skalowanie",
     segmentationSettingsTitle: "Segmentacja",
@@ -115,15 +115,15 @@ const LABELS = {
     analysisRequiresScaling: "Włącz skalowanie w kroku Skalowanie, aby uruchomić segmentację i analizę segmentową.",
     relativeTimeLabel: "rel.",
     medianKernelHint:
-      "0 wyłącza filtr. Mniejsza wartość zachowuje więcej detali, większa mocniej wygładza szpilki i szum. Dla aktywnego filtra używane są wartości nieparzyste.",
+      "Rozmiar okna filtra (w próbkach). Wartość 0 wyłącza filtr. Mała wartość (np. 3–11) zachowuje detale, ale słabiej redukuje szum. Duża wartość (np. 51–201) mocno wygładza sygnał. Używane są wyłącznie wartości nieparzyste — parzyste są automatycznie zaokrąglane w górę.",
     rangeStepHint:
-      "Najpierw ustaw zakres czasu po synchronizacji sygnałów. Potem dostrajasz filtr medianowy.",
+      "Zakres czasu (w minutach) wyznacza fragment nagrania do analizy. Po imporcie sygnały są synchronizowane do wspólnego okna. Suwaki pozwalają zawęzić ten zakres, np. aby pominąć fazę rozgrzewki lub zakłócenia na końcu nagrania.",
     analysisStepHint:
-      "W tym kroku uruchamiasz segmentację i dalszą analizę na danych przygotowanych w czyszczeniu.",
+      "Segmentacja dzieli każdy sygnał na jednorodne fragmenty algorytmem ruptures (Window + RBF). Optymalne k jest wybierane metodą elbow i weryfikowane kryterium BIC. Breakpointy z poszczególnych sygnałów są klastrowane — wspólne granice wskazują momenty zmian u wielu osób jednocześnie.",
     timeWindow: "Zakres czasu",
-    visibleSignalsHint: "Wybierz sygnały, które mają być widoczne na wykresach czyszczenia.",
-    scalingSignalsHint: "Wybierz sygnały, które mają być porównywane po skalowaniu.",
-    analysisSignalsHint: "Wybierz sygnały, które mają wejść do segmentacji i dalszej analizy.",
+    visibleSignalsHint: "Zaznaczone sygnały będą przetwarzane i widoczne na wykresach. Odznaczenie sygnału wyklucza go z czyszczenia, skalowania i dalszej analizy.",
+    scalingSignalsHint: "Zaznaczone sygnały przejdą normalizację Min-Max do zakresu 0–1 i będą porównywalne na wspólnym wykresie. Niezaznaczone sygnały zostaną pominięte.",
+    analysisSignalsHint: "Wybrane sygnały wchodzą do algorytmu segmentacji (ruptures) i dalszych analiz: korelacji Spearmana, trendów liniowych i eksportu CSV. Odznaczenie wyklucza sygnał z obliczeń.",
     includedSignal: "W analizie",
     skippedSignal: "Pominięty",
     scalingActive: "Aktywne",
@@ -136,7 +136,7 @@ const LABELS = {
     busyComputing: "Liczenie etapu",
     busyFinishing: "Finalizacja odpowiedzi",
     progressLabel: "Postęp",
-    importRawHint: "Po imporcie widzisz podgląd sygnału RAW. Przejście dalej uruchamia kolejne etapy.",
+    importRawHint: "Surowe dane GSR (przewodność skórna w µS) odczytane z plików CSV. Oś X to oryginalny czas nagrania. Przejdź do Czyszczenia, aby zsynchronizować sygnały, usunąć artefakty i zastosować filtrację.",
     nothingYet: "Brak wyników dla tego kroku.",
     next: "Dalej",
     back: "Wstecz",
@@ -159,13 +159,21 @@ const LABELS = {
     signalBicK: "BIC",
     runFullAnalysis: "Automatyczna analiza",
     download: "Pobierz CSV",
-    cleanStepHint: "W tym kroku stosowany jest filtr medianowy (medfilt).",
+    cleanStepHint: "Filtr medianowy (medfilt) działa jako okno przesuwne: dla każdej próbki zastępuje wartość medianą z okna o podanej szerokości. Skutecznie usuwa szpilki i impulsy zakłóceniowe, zachowując ogólny kształt sygnału.",
     signalColor: "Kolor",
-    autoPreviewHint: "Podgląd odświeża się automatycznie po zmianie parametrów.",
+    cleanedViewHint: "Sygnał po usunięciu artefaktów (outlierów, skoków), interpolacji liniowej, filtrze dolnoprzepustowym Butterwortha i opcjonalnym filtrze medianowym. Oś X to czas względny (minuty) od momentu synchronizacji.",
+    scaledViewHint: "Sygnał po normalizacji Min-Max do zakresu 0–1. Pozwala porównywać nagrania o różnych bazowych poziomach przewodności skórnej na wspólnej skali.",
     collapseSection: "Zwiń",
     expandSection: "Rozwiń",
     consensusChartTitle: "Konsensus grupowy (intensywność zmian)",
-    consensusLabel: "Konsensus"
+    consensusLabel: "Konsensus",
+    segmentListHint: "Tabela wykrytych segmentów po klastrowaniu breakpointów ze wszystkich sygnałów. Typ 'Wspólny' = granica z ≥2 sygnałów, 'Indywidualny' = z jednego.",
+    signalSegmentationHint: "Diagnostyka per sygnał: wykres z granicami segmentów, spadek kosztu (cost drop) i BIC. Punkt przegięcia na wykresie kosztu (elbow) wskazuje optymalną liczbę segmentów k. BIC penalizuje zbyt dużą liczbę breakpointów.",
+    consensusHint: "Intensywność zmian GSR obliczona jako różnica średnich i odchyleń standardowych w ruchomym oknie. Krzywa konsensusu = maksimum z wszystkich sygnałów. Szczyty = momenty największej grupowej reaktywności.",
+    correlationsHint: "Macierz korelacji Spearmana (rangowej) między sygnałami — globalnie i per segment. Wartość +1 = zgodny wzrost/spadek, -1 = odwrotny przebieg, 0 = brak zależności monotonicznej.",
+    trendsHint: "Mapa cieplna nachylenia regresji liniowej (slope) dopasowanej do każdego sygnału w każdym segmencie. Wartość dodatnia = wzrost poziomu GSR, ujemna = spadek. Pozwala ocenić kierunek zmian w poszczególnych odcinkach.",
+    exportHint: "Eksportuje statystyki opisowe (count, mean, std, min, Q25, Q50, Q75, max) wartości sygnału w wybranych segmentach do pliku CSV. Przydatne do dalszej analizy w R lub SPSS.",
+    segmentWindowHint: "Szerokość okna segmentacji (w sekundach) — minimalna długość segmentu i parametr okna algorytmu ruptures. Mniejsza wartość wykrywa krótsze zmiany, większa łączy drobne wahania w dłuższe fragmenty."
   },
   en: {
     title: "GSR Interactive Analyzer",
@@ -210,7 +218,7 @@ const LABELS = {
     scalingStepHint: "When scaling is enabled, segmentation runs on relative scale (0..1).",
     downsampleFactor: "Downsampling",
     scaleDownsampleHint:
-      "Downsampling is active only when scaling is enabled. With scaling off, analysis uses full resolution.",
+      "Downsampling reduces signal samples by the given factor (e.g. 10 = every 10th sample). Speeds up segmentation and visualization while preserving overall shape. Factor 1 = full resolution.",
     overlayTitle: "Signal overlay",
     cleanControls: "Cleaning controls",
     scaleControls: "Scaling controls",
@@ -218,7 +226,7 @@ const LABELS = {
     cleanedSignalsTitle: "Cleaned signals",
     scaledSignalsTitle: "Scaled signals",
     rawSignalsTitle: "RAW signals (import)",
-    medianKernel: "Median filter strength (window)",
+    medianKernel: "Window size (samples)",
     medianFilterTitle: "Median filter",
     scalingModeTitle: "Scaling",
     segmentationSettingsTitle: "Segmentation",
@@ -226,15 +234,15 @@ const LABELS = {
     analysisRequiresScaling: "Enable scaling in the Scaling step to run segmentation and segment-based analysis.",
     relativeTimeLabel: "rel.",
     medianKernelHint:
-      "0 disables the filter. Smaller values keep more details, larger values smooth spikes and noise more strongly. When enabled, odd values are used.",
+      "Filter window size (in samples). 0 disables the filter. Small values (e.g. 3–11) preserve details but reduce noise less. Large values (e.g. 51–201) smooth more aggressively. Only odd values are used — even values are rounded up automatically.",
     rangeStepHint:
-      "Set the time range first after synchronization, then tune median filtering.",
+      "Time range (in minutes) defines which part of the recording is analyzed. After import, signals are synchronized to a common window. Use the sliders to narrow the range, e.g. to skip warm-up or end-of-session noise.",
     analysisStepHint:
-      "This step runs segmentation and downstream analysis on data prepared in cleaning.",
+      "Segmentation divides each signal into homogeneous segments using the ruptures algorithm (Window + RBF model). Optimal k is selected via the elbow method and verified with BIC. Breakpoints from individual signals are clustered — shared boundaries indicate moments of simultaneous change across participants.",
     timeWindow: "Time window",
-    visibleSignalsHint: "Choose the signals that should stay visible in the cleaning charts.",
-    scalingSignalsHint: "Choose the signals that should be compared in the scaling charts.",
-    analysisSignalsHint: "Choose the signals that should be included in segmentation and downstream analysis.",
+    visibleSignalsHint: "Checked signals will be processed and visible in the charts. Unchecking a signal excludes it from cleaning, scaling, and downstream analysis.",
+    scalingSignalsHint: "Checked signals are normalized to 0–1 range using Min-Max scaling and become comparable on a shared chart. Unchecked signals are excluded from charts and further analysis.",
+    analysisSignalsHint: "Selected signals are fed into the segmentation algorithm (ruptures) and all downstream analyses: Spearman correlations, linear trends, and CSV export. Unchecking excludes from calculations.",
     includedSignal: "Included",
     skippedSignal: "Skipped",
     scalingActive: "Enabled",
@@ -247,7 +255,7 @@ const LABELS = {
     busyComputing: "Computing stage",
     busyFinishing: "Finalizing response",
     progressLabel: "Progress",
-    importRawHint: "After import you can review RAW signals. Moving forward computes next stages.",
+    importRawHint: "Raw GSR data (skin conductance in µS) read directly from CSV files. X-axis shows the original recording time. Proceed to Cleaning to synchronize signals, remove artifacts, and apply filtering.",
     nothingYet: "No results for this step yet.",
     next: "Next",
     back: "Back",
@@ -270,13 +278,21 @@ const LABELS = {
     signalBicK: "BIC",
     runFullAnalysis: "Automatic analysis",
     download: "Download CSV",
-    cleanStepHint: "This step applies median filtering (medfilt).",
+    cleanStepHint: "The median filter (medfilt) works as a sliding window: for each sample, it replaces the value with the median of the surrounding window. Effectively removes spikes and impulse noise while preserving the overall signal shape.",
     signalColor: "Color",
-    autoPreviewHint: "Preview refreshes automatically when parameters change.",
+    cleanedViewHint: "Signal after artifact removal (outliers, jumps), linear interpolation, Butterworth low-pass filter, and optional median filter. X-axis is relative time (minutes) from synchronization.",
+    scaledViewHint: "Signal after Min-Max normalization to 0–1 range. Allows comparing recordings with different baseline skin conductance levels on a shared scale.",
     collapseSection: "Collapse",
     expandSection: "Expand",
     consensusChartTitle: "Group consensus (change intensity)",
-    consensusLabel: "Consensus"
+    consensusLabel: "Consensus",
+    segmentListHint: "Table of detected segments after clustering breakpoints from all signals. 'Shared' = boundary from ≥2 signals, 'Individual' = from a single signal.",
+    signalSegmentationHint: "Per-signal diagnostics: signal chart with segment boundaries, cost drop, and BIC plots. The elbow point on the cost chart indicates the optimal number of segments k. BIC penalizes too many breakpoints.",
+    consensusHint: "GSR change intensity computed as the difference of means and standard deviations in a sliding window. Consensus curve = maximum across all signals. Peaks = moments of highest group reactivity.",
+    correlationsHint: "Spearman rank correlation matrix between signals — globally and per segment. +1 = concordant increase/decrease, -1 = opposite trend, 0 = no monotonic relationship.",
+    trendsHint: "Heatmap of linear regression slope fitted to each signal in each segment. Positive = GSR level increase, negative = decrease. Helps assess the direction of changes in each time segment.",
+    exportHint: "Exports descriptive statistics (count, mean, std, min, Q25, Q50, Q75, max) of signal values in selected segments to a CSV file. Useful for further statistical analysis in R or SPSS.",
+    segmentWindowHint: "Segmentation window width (in seconds) — minimum segment length and ruptures algorithm window parameter. Smaller values detect shorter changes, larger values merge minor fluctuations into longer segments."
   }
 } as const;
 
@@ -1979,7 +1995,7 @@ export default function App() {
                   <div className="control-group">
                     <div className="control-heading">
                       <h4>{t.segmentationSettingsTitle}</h4>
-                      <InfoTip content={t.analysisStepHint} label={t.infoAriaLabel} />
+                      <InfoTip content={t.segmentWindowHint} label={t.infoAriaLabel} />
                     </div>
                     <div className="stack">
                       <label className="slider-control">
@@ -2199,9 +2215,9 @@ export default function App() {
                   {activeProject.datasets.length > 0 && (
                     <div className="stack">
                       <div className="clean-plots-header">
-                        <div>
+                        <div className="section-heading-main">
                           <h4>{t.rawSignalsTitle}</h4>
-                          <p className="muted">{t.importRawHint}</p>
+                          <InfoTip content={t.importRawHint} label={t.infoAriaLabel} />
                         </div>
                       </div>
                       {renderRawPlots()}
@@ -2225,9 +2241,9 @@ export default function App() {
               {currentStep === "clean" && (
                 <div className="stack clean-step-content">
                   <div className="clean-plots-header">
-                    <div>
+                    <div className="section-heading-main">
                       <h4>{t.cleanedSignalsTitle}</h4>
-                      <p className="muted">{t.autoPreviewHint}</p>
+                      <InfoTip content={t.cleanedViewHint} label={t.infoAriaLabel} />
                     </div>
                   </div>
                   {renderProcessedPlots("clean", false, "stacked")}
@@ -2237,9 +2253,9 @@ export default function App() {
               {currentStep === "scale" && (
                 <div className="stack clean-step-content">
                   <div className="clean-plots-header">
-                    <div>
+                    <div className="section-heading-main">
                       <h4>{scalePreviewTitle}</h4>
-                      <p className="muted">{t.autoPreviewHint}</p>
+                      <InfoTip content={t.scaledViewHint} label={t.infoAriaLabel} />
                     </div>
                   </div>
                   {renderProcessedPlots(scalingEnabled ? "scaled" : "clean", true)}
@@ -2248,11 +2264,12 @@ export default function App() {
 
               {currentStep === "analysis" && (
                 <div className="stack">
-                  <p className="muted">{t.analysisStepHint}</p>
-
-                  <button onClick={() => void runSegmentation("manual")} disabled={analysisActionsDisabled}>
-                    {t.runSegmentation}
-                  </button>
+                  <div className="section-heading-main">
+                    <button onClick={() => void runSegmentation("manual")} disabled={analysisActionsDisabled}>
+                      {t.runSegmentation}
+                    </button>
+                    <InfoTip content={t.analysisStepHint} label={t.infoAriaLabel} />
+                  </div>
 
                   {segments ? (
                     <>
@@ -2261,7 +2278,10 @@ export default function App() {
                       )}
                       <div className="analysis-section">
                         <div className="analysis-section-header">
-                          <h4>{t.segmentList}</h4>
+                          <div className="section-heading-main">
+                            <h4>{t.segmentList}</h4>
+                            <InfoTip content={t.segmentListHint} label={t.infoAriaLabel} />
+                          </div>
                           <button
                             type="button"
                             className="analysis-section-toggle"
@@ -2306,7 +2326,10 @@ export default function App() {
                       {signalDiagnosticPanels.length > 0 && (
                         <div className="analysis-section stack">
                           <div className="analysis-section-header">
-                            <h4>{t.signalSegmentationTitle}</h4>
+                            <div className="section-heading-main">
+                              <h4>{t.signalSegmentationTitle}</h4>
+                              <InfoTip content={t.signalSegmentationHint} label={t.infoAriaLabel} />
+                            </div>
                             <button
                               type="button"
                               className="analysis-section-toggle"
@@ -2380,7 +2403,10 @@ export default function App() {
                           {consensusChartOption && (
                             <div className="analysis-section">
                               <div className="analysis-section-header">
-                                <h4>{t.consensusChartTitle}</h4>
+                                <div className="section-heading-main">
+                                  <h4>{t.consensusChartTitle}</h4>
+                                  <InfoTip content={t.consensusHint} label={t.infoAriaLabel} />
+                                </div>
                                 <button
                                   type="button"
                                   className="analysis-section-toggle"
@@ -2408,9 +2434,12 @@ export default function App() {
 
                   <div className="plot-card analysis-section">
                     <div className="analysis-section-header">
-                      <button onClick={runCorrelations} disabled={analysisActionsDisabled}>
-                        {t.runCorrelations}
-                      </button>
+                      <div className="section-heading-main">
+                        <button onClick={runCorrelations} disabled={analysisActionsDisabled}>
+                          {t.runCorrelations}
+                        </button>
+                        <InfoTip content={t.correlationsHint} label={t.infoAriaLabel} />
+                      </div>
                       <button
                         type="button"
                         className="analysis-section-toggle"
@@ -2471,9 +2500,12 @@ export default function App() {
 
                   <div className="plot-card analysis-section">
                     <div className="analysis-section-header">
-                      <button onClick={runTrends} disabled={analysisActionsDisabled}>
-                        {t.runTrends}
-                      </button>
+                      <div className="section-heading-main">
+                        <button onClick={runTrends} disabled={analysisActionsDisabled}>
+                          {t.runTrends}
+                        </button>
+                        <InfoTip content={t.trendsHint} label={t.infoAriaLabel} />
+                      </div>
                       <button type="button" className="analysis-section-toggle" onClick={() => toggleAnalysisSection("trends")}>
                         {isAnalysisSectionCollapsed("trends") ? t.expandSection : t.collapseSection}
                       </button>
@@ -2492,9 +2524,12 @@ export default function App() {
 
                   <div className="plot-card analysis-section">
                     <div className="analysis-section-header">
-                      <button onClick={runExport} disabled={analysisActionsDisabled || selectedSegmentNumbers.length === 0}>
-                        {t.runExport}
-                      </button>
+                      <div className="section-heading-main">
+                        <button onClick={runExport} disabled={analysisActionsDisabled || selectedSegmentNumbers.length === 0}>
+                          {t.runExport}
+                        </button>
+                        <InfoTip content={t.exportHint} label={t.infoAriaLabel} />
+                      </div>
                       <button type="button" className="analysis-section-toggle" onClick={() => toggleAnalysisSection("export")}>
                         {isAnalysisSectionCollapsed("export") ? t.expandSection : t.collapseSection}
                       </button>
