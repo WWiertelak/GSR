@@ -45,8 +45,16 @@ type BusyProgress = {
   total: number;
 };
 
+type CleaningFilterConfigKey =
+  | "clean_filter_physiological_range"
+  | "clean_filter_zscore"
+  | "clean_filter_jump"
+  | "clean_filter_iqr"
+  | "clean_filter_butterworth";
+
 const SCIENTIFIC_PALETTE = ["#003049", "#0077b6", "#0a9396", "#94d2bd", "#ee9b00", "#bb3e03", "#9b2226"] as const;
 const AUTO_PREVIEW_STEPS = new Set(["import", "clean", "scale"]);
+const MAX_MANUAL_SEGMENT_K = 20;
 
 const STEPS = [
   { key: "import", pl: "Import", en: "Import" },
@@ -85,6 +93,7 @@ const LABELS = {
     alias: "Alias",
     datasetsInProject: "Sygnały w projekcie",
     runPreview: "Odśwież podgląd",
+    applySettings: "Zastosuj ustawienia",
     saveVersion: "Zapisz wersję",
     autosaveSaving: "Autozapis: zapisywanie...",
     autosaveSaved: "Autozapis: zapisano",
@@ -97,9 +106,9 @@ const LABELS = {
     applyScaling: "Zastosuj skalowanie",
     undoScaling: "Cofnij skalowanie",
     scalingStepHint: "Po włączeniu skalowania segmentacja działa na skali względnej (0..1).",
-    downsampleFactor: "Downsampling",
+    downsampleFactor: "Interwał downsamplingu (s)",
     scaleDownsampleHint:
-      "Downsampling zmniejsza liczbę próbek sygnału przez podany współczynnik (np. 10 = co 10-ta próbka). Przyspiesza segmentację i wizualizację przy zachowaniu ogólnego kształtu. Przy współczynniku 1 analiza używa pełnej rozdzielczości.",
+      "Interwał downsamplingu definiuje próbkowanie czasowe: 1 s = 1 Hz, 2 s = co 2 sekundy itd. Pozwala redukować liczbę punktów do analizy przez wielokrotności sekundy przy zachowaniu trendu sygnału.",
     overlayTitle: "Nałożenie sygnałów",
     cleanControls: "Panel czyszczenia",
     scaleControls: "Panel skalowania",
@@ -109,9 +118,34 @@ const LABELS = {
     rawSignalsTitle: "Sygnały RAW (import)",
     medianKernel: "Rozmiar okna (próbki)",
     medianFilterTitle: "Filtr medianowy",
+    cleanFiltersTitle: "Filtry czyszczenia",
+    cleanFiltersHint:
+      "Filtry działają na etapie usuwania artefaktów przed interpolacją. Odznaczenie wyłącza dany warunek detekcji.",
+    filterPhysioTitle: "Zakres fizjologiczny",
+    filterPhysioDescription: "Odrzuca wartości poza typowym zakresem GSR (0.5-20 uS).",
+    filterPhysioHint: "Chroni przed wartościami niefizjologicznymi wynikającymi np. z błędu pomiaru lub awarii sensora.",
+    filterZscoreTitle: "Odchylenie Z-score",
+    filterZscoreDescription: "Odrzuca punkty statystycznie odstające względem całego sygnału.",
+    filterZscoreHint: "Im większa odchyłka od średniej (w SD), tym większa szansa, że punkt jest artefaktem.",
+    filterJumpTitle: "Nagłe skoki",
+    filterJumpDescription: "Odrzuca próbki z nienaturalnie dużą zmianą między kolejnymi punktami.",
+    filterJumpHint: "Pomaga usuwać ostre skoki amplitudy, typowe dla ruchu elektrody lub zakłóceń chwilowych.",
+    filterIqrTitle: "Zakres kwartylowy (IQR)",
+    filterIqrDescription: "Odrzuca punkty poza zakresem kwartylowym [Q1-1.5*IQR, Q3+1.5*IQR].",
+    filterIqrHint: "Filtrowanie IQR jest odporne na rozkłady nienormalne i dobrze wyłapuje ogony rozkładu.",
+    filterButterworthTitle: "Filtr Butterwortha",
+    filterButterworthDescription: "Wygładza sygnał filtrem dolnoprzepustowym po interpolacji braków.",
+    filterButterworthHint: "Usuwa wysokoczęstotliwościowy szum i zostawia wolniejsze zmiany sygnału GSR.",
     scalingModeTitle: "Skalowanie",
     segmentationSettingsTitle: "Segmentacja",
     segmentWindow: "Okno (s)",
+    segmentKOverride: "Liczba segmentów k",
+    segmentKOverrideAuto: "auto",
+    segmentKPerSignal: "Ręczne k per sygnał",
+    segmentKPerSignalHint:
+      "Każdy sygnał może mieć własne ręczne k. Wartość 0 oznacza auto (elbow) dla danego sygnału.",
+    segmentKOverrideHint:
+      "Wartość 0 = auto (elbow). Wartość >0 wymusza ręczne k dla wszystkich sygnałów, niezależnie od automatycznego wyboru.",
     analysisRequiresScaling: "Włącz skalowanie w kroku Skalowanie, aby uruchomić segmentację i analizę segmentową.",
     relativeTimeLabel: "rel.",
     medianKernelHint:
@@ -136,6 +170,7 @@ const LABELS = {
     busyComputing: "Liczenie etapu",
     busyFinishing: "Finalizacja odpowiedzi",
     progressLabel: "Postęp",
+    pendingApplyNotice: "Masz niezastosowane zmiany ustawień. Kliknij „Zastosuj ustawienia” w panelu po lewej.",
     importRawHint: "Surowe dane GSR (przewodność skórna w µS) odczytane z plików CSV. Oś X to oryginalny czas nagrania. Przejdź do Czyszczenia, aby zsynchronizować sygnały, usunąć artefakty i zastosować filtrację.",
     nothingYet: "Brak wyników dla tego kroku.",
     next: "Dalej",
@@ -160,6 +195,16 @@ const LABELS = {
     runFullAnalysis: "Automatyczna analiza",
     download: "Pobierz CSV",
     cleanStepHint: "Filtr medianowy (medfilt) działa jako okno przesuwne: dla każdej próbki zastępuje wartość medianą z okna o podanej szerokości. Skutecznie usuwa szpilki i impulsy zakłóceniowe, zachowując ogólny kształt sygnału.",
+    cleaningSummaryTitle: "Podsumowanie odrzuceń",
+    cleaningSummaryHint:
+      "Podsumowanie pokazuje wpływ czyszczenia na liczbę punktów: artefakty, zakres czasu i efekt downsamplingu dla wykresów analitycznych.",
+    cleaningSummarySignal: "Sygnał",
+    cleaningSummaryArtifacts: "Artefakty odrzucone",
+    cleaningSummaryOutsideRange: "Poza zakresem czasu",
+    cleaningSummaryInChart: "Punkty na wykresie clean",
+    cleaningSummaryTotal: "Suma",
+    cleaningSummaryDownsample: "Downsampling (wspólny)",
+    cleaningSummaryDropped: "pominięto",
     signalColor: "Kolor",
     cleanedViewHint: "Sygnał po usunięciu artefaktów (outlierów, skoków), interpolacji liniowej, filtrze dolnoprzepustowym Butterwortha i opcjonalnym filtrze medianowym. Oś X to czas względny (minuty) od momentu synchronizacji.",
     scaledViewHint: "Sygnał po normalizacji Min-Max do zakresu 0–1. Pozwala porównywać nagrania o różnych bazowych poziomach przewodności skórnej na wspólnej skali.",
@@ -173,7 +218,9 @@ const LABELS = {
     correlationsHint: "Macierz korelacji Spearmana (rangowej) między sygnałami — globalnie i per segment. Wartość +1 = zgodny wzrost/spadek, -1 = odwrotny przebieg, 0 = brak zależności monotonicznej.",
     trendsHint: "Mapa cieplna nachylenia regresji liniowej (slope) dopasowanej do każdego sygnału w każdym segmencie. Wartość dodatnia = wzrost poziomu GSR, ujemna = spadek. Pozwala ocenić kierunek zmian w poszczególnych odcinkach.",
     exportHint: "Eksportuje statystyki opisowe (count, mean, std, min, Q25, Q50, Q75, max) wartości sygnału w wybranych segmentach do pliku CSV. Przydatne do dalszej analizy w R lub SPSS.",
-    segmentWindowHint: "Szerokość okna segmentacji (w sekundach) — minimalna długość segmentu i parametr okna algorytmu ruptures. Mniejsza wartość wykrywa krótsze zmiany, większa łączy drobne wahania w dłuższe fragmenty."
+    segmentWindowHint: "Szerokość okna segmentacji (w sekundach) — minimalna długość segmentu i parametr okna algorytmu ruptures. Mniejsza wartość wykrywa krótsze zmiany, większa łączy drobne wahania w dłuższe fragmenty.",
+    segmentKOverrideControlHint:
+      "Wybór ręcznego k przydaje się, gdy minimum kosztu/BIC wypada dla większej liczby segmentów niż punkt elbow."
   },
   en: {
     title: "GSR Interactive Analyzer",
@@ -204,6 +251,7 @@ const LABELS = {
     alias: "Alias",
     datasetsInProject: "Datasets in project",
     runPreview: "Refresh preview",
+    applySettings: "Apply settings",
     saveVersion: "Save version",
     autosaveSaving: "Autosave: saving...",
     autosaveSaved: "Autosave: saved",
@@ -216,9 +264,9 @@ const LABELS = {
     applyScaling: "Apply scaling",
     undoScaling: "Undo scaling",
     scalingStepHint: "When scaling is enabled, segmentation runs on relative scale (0..1).",
-    downsampleFactor: "Downsampling",
+    downsampleFactor: "Downsampling interval (s)",
     scaleDownsampleHint:
-      "Downsampling reduces signal samples by the given factor (e.g. 10 = every 10th sample). Speeds up segmentation and visualization while preserving overall shape. Factor 1 = full resolution.",
+      "Downsampling interval defines time-based sampling: 1 s = 1 Hz, 2 s = every 2 seconds, etc. It reduces points used for analysis via second multiples while preserving the signal trend.",
     overlayTitle: "Signal overlay",
     cleanControls: "Cleaning controls",
     scaleControls: "Scaling controls",
@@ -228,9 +276,34 @@ const LABELS = {
     rawSignalsTitle: "RAW signals (import)",
     medianKernel: "Window size (samples)",
     medianFilterTitle: "Median filter",
+    cleanFiltersTitle: "Cleaning filters",
+    cleanFiltersHint:
+      "Filters run in the artifact-removal stage before interpolation. Unchecking disables a specific detection condition.",
+    filterPhysioTitle: "Physiological range",
+    filterPhysioDescription: "Rejects values outside the typical GSR range (0.5-20 uS).",
+    filterPhysioHint: "Protects against non-physiological values caused by measurement glitches or sensor issues.",
+    filterZscoreTitle: "Z-score deviation",
+    filterZscoreDescription: "Rejects points that are statistical outliers against the full signal.",
+    filterZscoreHint: "The farther from the mean (in SD units), the more likely a point is an artifact.",
+    filterJumpTitle: "Abrupt jumps",
+    filterJumpDescription: "Rejects samples with unnaturally large changes between consecutive points.",
+    filterJumpHint: "Helps remove sudden spikes typically caused by electrode movement or transient interference.",
+    filterIqrTitle: "Interquartile range (IQR)",
+    filterIqrDescription: "Rejects points outside [Q1-1.5*IQR, Q3+1.5*IQR].",
+    filterIqrHint: "IQR filtering is robust for non-normal distributions and catches heavy-tail points well.",
+    filterButterworthTitle: "Butterworth filter",
+    filterButterworthDescription: "Smooths the signal with a low-pass filter after interpolation.",
+    filterButterworthHint: "Removes high-frequency noise and keeps slower GSR signal dynamics.",
     scalingModeTitle: "Scaling",
     segmentationSettingsTitle: "Segmentation",
     segmentWindow: "Window (s)",
+    segmentKOverride: "Segment count k",
+    segmentKOverrideAuto: "auto",
+    segmentKPerSignal: "Manual k per signal",
+    segmentKPerSignalHint:
+      "Each signal can have its own manual k. Value 0 means auto (elbow) for that signal.",
+    segmentKOverrideHint:
+      "Value 0 = auto (elbow). Value >0 forces manual k for all signals regardless of automatic selection.",
     analysisRequiresScaling: "Enable scaling in the Scaling step to run segmentation and segment-based analysis.",
     relativeTimeLabel: "rel.",
     medianKernelHint:
@@ -255,6 +328,7 @@ const LABELS = {
     busyComputing: "Computing stage",
     busyFinishing: "Finalizing response",
     progressLabel: "Progress",
+    pendingApplyNotice: "You have unapplied setting changes. Click 'Apply settings' in the left panel.",
     importRawHint: "Raw GSR data (skin conductance in µS) read directly from CSV files. X-axis shows the original recording time. Proceed to Cleaning to synchronize signals, remove artifacts, and apply filtering.",
     nothingYet: "No results for this step yet.",
     next: "Next",
@@ -279,6 +353,16 @@ const LABELS = {
     runFullAnalysis: "Automatic analysis",
     download: "Download CSV",
     cleanStepHint: "The median filter (medfilt) works as a sliding window: for each sample, it replaces the value with the median of the surrounding window. Effectively removes spikes and impulse noise while preserving the overall signal shape.",
+    cleaningSummaryTitle: "Cleaning summary",
+    cleaningSummaryHint:
+      "This summary shows how cleaning affects point counts: rejected artifacts, time-window exclusions, and downsampling impact for analysis charts.",
+    cleaningSummarySignal: "Signal",
+    cleaningSummaryArtifacts: "Rejected artifacts",
+    cleaningSummaryOutsideRange: "Outside time range",
+    cleaningSummaryInChart: "Points on clean chart",
+    cleaningSummaryTotal: "Total",
+    cleaningSummaryDownsample: "Downsampling (shared)",
+    cleaningSummaryDropped: "dropped",
     signalColor: "Color",
     cleanedViewHint: "Signal after artifact removal (outliers, jumps), linear interpolation, Butterworth low-pass filter, and optional median filter. X-axis is relative time (minutes) from synchronization.",
     scaledViewHint: "Signal after Min-Max normalization to 0–1 range. Allows comparing recordings with different baseline skin conductance levels on a shared scale.",
@@ -292,7 +376,9 @@ const LABELS = {
     correlationsHint: "Spearman rank correlation matrix between signals — globally and per segment. +1 = concordant increase/decrease, -1 = opposite trend, 0 = no monotonic relationship.",
     trendsHint: "Heatmap of linear regression slope fitted to each signal in each segment. Positive = GSR level increase, negative = decrease. Helps assess the direction of changes in each time segment.",
     exportHint: "Exports descriptive statistics (count, mean, std, min, Q25, Q50, Q75, max) of signal values in selected segments to a CSV file. Useful for further statistical analysis in R or SPSS.",
-    segmentWindowHint: "Segmentation window width (in seconds) — minimum segment length and ruptures algorithm window parameter. Smaller values detect shorter changes, larger values merge minor fluctuations into longer segments."
+    segmentWindowHint: "Segmentation window width (in seconds) — minimum segment length and ruptures algorithm window parameter. Smaller values detect shorter changes, larger values merge minor fluctuations into longer segments.",
+    segmentKOverrideControlHint:
+      "Manual k is useful when cost/BIC minimum suggests more segments than the elbow point."
   }
 } as const;
 
@@ -317,6 +403,39 @@ function normalizeMedianKernel(value: number): number {
     return clamped;
   }
   return clamped === 401 ? 399 : clamped + 1;
+}
+
+function normalizeDownsampleIntervalSeconds(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 1;
+  }
+  return Math.max(1, Math.min(120, Math.round(value)));
+}
+
+function normalizeSegmentKOverride(value: number | null | undefined): number | null {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return null;
+  }
+  const rounded = Math.round(value);
+  if (rounded <= 0) {
+    return null;
+  }
+  return clampRange(rounded, 1, MAX_MANUAL_SEGMENT_K);
+}
+
+function normalizeSegmentKOverrides(overrides: Record<string, unknown> | null | undefined): Record<string, number> {
+  if (!overrides || typeof overrides !== "object") {
+    return {};
+  }
+  const normalized: Record<string, number> = {};
+  for (const [alias, rawValue] of Object.entries(overrides)) {
+    const numericValue = typeof rawValue === "number" ? rawValue : Number(rawValue);
+    const normalizedValue = normalizeSegmentKOverride(numericValue);
+    if (normalizedValue !== null) {
+      normalized[alias] = normalizedValue;
+    }
+  }
+  return normalized;
 }
 
 function formatDate(value: string, language: Language): string {
@@ -366,12 +485,24 @@ function formatRelativeTime(minutes: number): string {
   return `${mins}:${String(secs).padStart(2, "0")}`;
 }
 
+function formatCountWithPercent(value: number, total: number): string {
+  const safeValue = Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+  const safeTotal = Number.isFinite(total) ? Math.max(0, Math.round(total)) : 0;
+  const percent = safeTotal > 0 ? ((safeValue / safeTotal) * 100).toFixed(1) : "0.0";
+  return `${safeValue} (${percent}%)`;
+}
+
 function normalizeConfig(config?: Partial<PipelineConfig> | null): PipelineConfig {
-  return {
+  const merged = {
     ...defaultPipelineConfig(),
     ...config,
     signal_colors: config?.signal_colors ?? {},
     scaling_enabled: true
+  };
+  return {
+    ...merged,
+    segment_k_override: normalizeSegmentKOverride(merged.segment_k_override),
+    segment_k_overrides: normalizeSegmentKOverrides(merged.segment_k_overrides as Record<string, unknown> | undefined)
   };
 }
 
@@ -403,8 +534,11 @@ export default function App() {
 
   const [uploadDrafts, setUploadDrafts] = useState<UploadDraft[]>([]);
   const [selectedAliases, setSelectedAliases] = useState<string[]>([]);
+  const [draftSelectedAliases, setDraftSelectedAliases] = useState<string[]>([]);
 
-  const [config, setConfig] = useState<PipelineConfig>(normalizeConfig(defaultPipelineConfig()));
+  const initialPipelineConfig = useMemo(() => normalizeConfig(defaultPipelineConfig()), []);
+  const [config, setConfig] = useState<PipelineConfig>(initialPipelineConfig);
+  const [draftConfig, setDraftConfig] = useState<PipelineConfig>(initialPipelineConfig);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [segments, setSegments] = useState<SegmentResponse | null>(null);
   const [correlations, setCorrelations] = useState<CorrelationResponse | null>(null);
@@ -425,9 +559,9 @@ export default function App() {
   const minRange = 0;
   const maxRange = preview?.range.to ?? 100;
 
-  const visibleRangeFrom = clampRange(config.time_range_from ?? minRange, minRange, maxRange);
-  const visibleRangeTo = clampRange(config.time_range_to ?? maxRange, visibleRangeFrom, maxRange);
-  const medianKernelSliderValue = normalizeMedianKernel(config.median_kernel);
+  const visibleRangeFrom = clampRange(draftConfig.time_range_from ?? minRange, minRange, maxRange);
+  const visibleRangeTo = clampRange(draftConfig.time_range_to ?? maxRange, visibleRangeFrom, maxRange);
+  const medianKernelSliderValue = normalizeMedianKernel(draftConfig.median_kernel);
 
   const refreshProjects = async () => {
     const loaded = await listProjects();
@@ -437,10 +571,9 @@ export default function App() {
   const syncActiveProjectFromBackend = async (projectId: string) => {
     const details = await getProject(projectId);
     setActiveProject(details);
-    setSelectedAliases((previous) => {
-      const allowed = new Set(details.datasets.map((dataset) => dataset.alias));
-      return Array.from(new Set(previous.filter((alias) => allowed.has(alias))));
-    });
+    const allowed = new Set(details.datasets.map((dataset) => dataset.alias));
+    setSelectedAliases((previous) => Array.from(new Set(previous.filter((alias) => allowed.has(alias)))));
+    setDraftSelectedAliases((previous) => Array.from(new Set(previous.filter((alias) => allowed.has(alias)))));
   };
 
   const resetDerivedResults = () => {
@@ -456,9 +589,13 @@ export default function App() {
   const openProject = async (projectId: string) => {
     setError(null);
     const details = await getProject(projectId);
+    const normalizedConfig = normalizeConfig(details.pipeline_config);
     setActiveProject(details);
-    setConfig(normalizeConfig(details.pipeline_config));
-    setSelectedAliases(details.datasets.map((dataset) => dataset.alias));
+    setConfig(normalizedConfig);
+    setDraftConfig(normalizedConfig);
+    const allAliases = details.datasets.map((dataset) => dataset.alias);
+    setSelectedAliases(allAliases);
+    setDraftSelectedAliases(allAliases);
     setUploadDrafts([]);
     resetDerivedResults();
     setWizardStep(0);
@@ -480,9 +617,18 @@ export default function App() {
     rename?: { from: string; to: string }
   ) => {
     const details = await getProject(projectId);
+    const normalizedConfig = normalizeConfig(details.pipeline_config);
     setActiveProject(details);
-    setConfig(normalizeConfig(details.pipeline_config));
+    setConfig(normalizedConfig);
+    setDraftConfig(normalizedConfig);
     setSelectedAliases((previous) => {
+      const renamedAliases = rename
+        ? previous.map((alias) => (alias === rename.from ? rename.to : alias))
+        : previous;
+      const allowed = new Set(details.datasets.map((dataset) => dataset.alias));
+      return Array.from(new Set(renamedAliases.filter((alias) => allowed.has(alias))));
+    });
+    setDraftSelectedAliases((previous) => {
       const renamedAliases = rename
         ? previous.map((alias) => (alias === rename.from ? rename.to : alias))
         : previous;
@@ -525,8 +671,8 @@ export default function App() {
     setSelectedSegmentNumbers(segments.segments.map((segment) => segment.segment_no));
   }, [segments]);
 
-  const updateConfig = (patch: Partial<PipelineConfig>) => {
-    setConfig((prev) => normalizeConfig({ ...prev, ...patch }));
+  const updateDraftConfig = (patch: Partial<PipelineConfig>) => {
+    setDraftConfig((prev) => normalizeConfig({ ...prev, ...patch }));
   };
 
   const filteredAliases = useMemo(() => {
@@ -536,6 +682,29 @@ export default function App() {
     const allowed = new Set(activeProject.datasets.map((dataset) => dataset.alias));
     return selectedAliases.filter((alias) => allowed.has(alias));
   }, [activeProject, selectedAliases]);
+
+  const filteredDraftAliases = useMemo(() => {
+    if (!activeProject) {
+      return [];
+    }
+    const allowed = new Set(activeProject.datasets.map((dataset) => dataset.alias));
+    return draftSelectedAliases.filter((alias) => allowed.has(alias));
+  }, [activeProject, draftSelectedAliases]);
+
+  const applyConfigChanges = () => {
+    const normalizedDraft = normalizeConfig(draftConfig);
+    setDraftConfig(normalizedDraft);
+    setConfig(normalizedDraft);
+    setDraftSelectedAliases(filteredDraftAliases);
+    setSelectedAliases(filteredDraftAliases);
+  };
+
+  const hasPendingConfigChanges = useMemo(() => {
+    const configChanged = JSON.stringify(draftConfig) !== JSON.stringify(config);
+    const appliedAliasesSignature = JSON.stringify([...filteredAliases].sort());
+    const draftAliasesSignature = JSON.stringify([...filteredDraftAliases].sort());
+    return configChanged || appliedAliasesSignature !== draftAliasesSignature;
+  }, [config, draftConfig, filteredAliases, filteredDraftAliases]);
 
   const sortedProjects = useMemo(
     () =>
@@ -547,11 +716,48 @@ export default function App() {
 
   const currentStep = STEPS[wizardStep]?.key;
 
-  const signalColors = useMemo(() => normalizeConfig(config).signal_colors, [config]);
+  const signalColors = useMemo(() => normalizeConfig(draftConfig).signal_colors, [draftConfig]);
   const scalingEnabled = true;
   const totalSignalCount = activeProject?.datasets.length ?? 0;
   const focusedSidebarLayout = currentStep === "clean" || currentStep === "scale" || currentStep === "analysis";
   const scalePreviewTitle = scalingEnabled ? t.scaledSignalsTitle : t.cleanedSignalsTitle;
+  const cleaningFilterControls: Array<{
+    key: CleaningFilterConfigKey;
+    title: string;
+    description: string;
+    hint: string;
+  }> = [
+    {
+      key: "clean_filter_physiological_range",
+      title: t.filterPhysioTitle,
+      description: t.filterPhysioDescription,
+      hint: t.filterPhysioHint,
+    },
+    {
+      key: "clean_filter_zscore",
+      title: t.filterZscoreTitle,
+      description: t.filterZscoreDescription,
+      hint: t.filterZscoreHint,
+    },
+    {
+      key: "clean_filter_jump",
+      title: t.filterJumpTitle,
+      description: t.filterJumpDescription,
+      hint: t.filterJumpHint,
+    },
+    {
+      key: "clean_filter_iqr",
+      title: t.filterIqrTitle,
+      description: t.filterIqrDescription,
+      hint: t.filterIqrHint,
+    },
+    {
+      key: "clean_filter_butterworth",
+      title: t.filterButterworthTitle,
+      description: t.filterButterworthDescription,
+      hint: t.filterButterworthHint,
+    },
+  ];
   const analysisActionsDisabled = Boolean(busyLabel);
   const analysisSignature = useMemo(
     () =>
@@ -562,7 +768,15 @@ export default function App() {
           median_kernel: config.median_kernel,
           scaling_enabled: config.scaling_enabled,
           scaling_method: config.scaling_method,
+          clean_filter_physiological_range: config.clean_filter_physiological_range,
+          clean_filter_zscore: config.clean_filter_zscore,
+          clean_filter_jump: config.clean_filter_jump,
+          clean_filter_iqr: config.clean_filter_iqr,
+          clean_filter_butterworth: config.clean_filter_butterworth,
+          downsample_interval_seconds: config.downsample_interval_seconds,
           segment_width: config.segment_width,
+          segment_k_override: config.segment_k_override,
+          segment_k_overrides: config.segment_k_overrides,
           cluster_tolerance_seconds: config.cluster_tolerance_seconds,
           downsample_factor: config.downsample_factor,
           time_range_from: config.time_range_from,
@@ -571,9 +785,17 @@ export default function App() {
       }),
     [
       activeProject?.id,
+      config.clean_filter_butterworth,
+      config.clean_filter_iqr,
+      config.clean_filter_jump,
+      config.clean_filter_physiological_range,
+      config.clean_filter_zscore,
       config.cluster_tolerance_seconds,
+      config.downsample_interval_seconds,
       config.downsample_factor,
       config.median_kernel,
+      config.segment_k_override,
+      config.segment_k_overrides,
       config.scaling_enabled,
       config.scaling_method,
       config.segment_width,
@@ -597,7 +819,7 @@ export default function App() {
   }, [activeProject?.id, analysisSignature]);
 
   const toggleSelectedAlias = (alias: string, checked: boolean) => {
-    setSelectedAliases((prev) => {
+    setDraftSelectedAliases((prev) => {
       if (checked) {
         return prev.includes(alias) ? prev : [...prev, alias];
       }
@@ -742,7 +964,7 @@ export default function App() {
   ]);
 
   const runSegmentation = async (mode: "auto" | "manual" = "manual") => {
-    if (!activeProject || filteredAliases.length === 0 || !scalingEnabled) {
+    if (!activeProject || filteredAliases.length === 0 || !scalingEnabled || hasPendingConfigChanges) {
       return;
     }
     setError(null);
@@ -790,7 +1012,13 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!activeProject || currentStep !== "analysis" || analysisActionsDisabled || filteredAliases.length === 0) {
+    if (
+      !activeProject ||
+      currentStep !== "analysis" ||
+      analysisActionsDisabled ||
+      hasPendingConfigChanges ||
+      filteredAliases.length === 0
+    ) {
       return;
     }
     if (lastSegmentSignature === analysisSignature) {
@@ -808,11 +1036,12 @@ export default function App() {
     analysisSignature,
     currentStep,
     filteredAliases.length,
+    hasPendingConfigChanges,
     lastSegmentSignature
   ]);
 
   const runCorrelations = async () => {
-    if (!activeProject || filteredAliases.length === 0 || !scalingEnabled) {
+    if (!activeProject || filteredAliases.length === 0 || !scalingEnabled || hasPendingConfigChanges) {
       return;
     }
     setError(null);
@@ -835,7 +1064,7 @@ export default function App() {
   };
 
   const runTrends = async () => {
-    if (!activeProject || filteredAliases.length === 0 || !scalingEnabled) {
+    if (!activeProject || filteredAliases.length === 0 || !scalingEnabled || hasPendingConfigChanges) {
       return;
     }
     setError(null);
@@ -858,7 +1087,13 @@ export default function App() {
   };
 
   const runExport = async () => {
-    if (!activeProject || filteredAliases.length === 0 || selectedSegmentNumbers.length === 0 || !scalingEnabled) {
+    if (
+      !activeProject ||
+      filteredAliases.length === 0 ||
+      selectedSegmentNumbers.length === 0 ||
+      !scalingEnabled ||
+      hasPendingConfigChanges
+    ) {
       return;
     }
     setError(null);
@@ -913,14 +1148,15 @@ export default function App() {
       );
       const uploadedColors = Object.fromEntries(uploadDrafts.map((draft) => [draft.alias, draft.color]));
       const nextConfig = normalizeConfig({
-        ...config,
+        ...draftConfig,
         signal_colors: {
-          ...signalColors,
+          ...(draftConfig.signal_colors ?? {}),
           ...uploadedColors
         }
       });
       await patchProject(activeProject.id, { pipeline_config: nextConfig });
       setConfig(nextConfig);
+      setDraftConfig(nextConfig);
       await openProject(activeProject.id);
       setBusyPhase(t.busyFinishing, 3);
     } catch (err) {
@@ -1161,6 +1397,92 @@ export default function App() {
     );
   };
 
+  const renderCleaningSummary = () => {
+    const summary = preview?.cleaning_summary;
+    if (!summary || !Array.isArray(summary.per_alias) || summary.per_alias.length === 0) {
+      return null;
+    }
+
+    return (
+      <div className="cleaning-summary-card">
+        <div className="clean-plots-header cleaning-summary-header">
+          <div className="section-heading-main">
+            <h4>{t.cleaningSummaryTitle}</h4>
+            <InfoTip content={t.cleaningSummaryHint} label={t.infoAriaLabel} />
+          </div>
+        </div>
+
+        <table className="cleaning-summary-table">
+          <thead>
+            <tr>
+              <th>{t.cleaningSummarySignal}</th>
+              <th>{t.cleaningSummaryArtifacts}</th>
+              <th>{t.cleaningSummaryOutsideRange}</th>
+              <th>{t.cleaningSummaryInChart}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {summary.per_alias.map((entry) => (
+              <tr key={`cleaning-summary-${entry.alias}`}>
+                <td>{entry.alias}</td>
+                <td>{formatCountWithPercent(entry.artifact_rejected_points, entry.synced_points)}</td>
+                <td>{formatCountWithPercent(entry.outside_time_window_points, entry.synced_points)}</td>
+                <td>{formatCountWithPercent(entry.in_time_window_points, entry.synced_points)}</td>
+              </tr>
+            ))}
+            <tr className="cleaning-summary-total-row">
+              <td>{t.cleaningSummaryTotal}</td>
+              <td>{formatCountWithPercent(summary.totals.artifact_rejected_points, summary.totals.synced_points)}</td>
+              <td>{formatCountWithPercent(summary.totals.outside_time_window_points, summary.totals.synced_points)}</td>
+              <td>{formatCountWithPercent(summary.totals.in_time_window_points, summary.totals.synced_points)}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    );
+  };
+
+  const renderScaleDownsampleInfo = () => {
+    const totals = preview?.cleaning_summary?.totals;
+    if (!totals) {
+      return null;
+    }
+
+    return (
+      <div className="cleaning-summary-card downsample-stage-card">
+        <div className="clean-plots-header cleaning-summary-header">
+          <div className="section-heading-main">
+            <h4>{t.cleaningSummaryDownsample}</h4>
+            <InfoTip content={t.scaleDownsampleHint} label={t.infoAriaLabel} />
+          </div>
+        </div>
+        <p className="cleaning-summary-downsample muted">
+          {totals.merged_points_before_downsampling} {"->"} {totals.merged_points_after_downsampling} (
+          {t.cleaningSummaryDropped} {totals.downsampled_points})
+        </p>
+      </div>
+    );
+  };
+
+  const updateAliasSegmentKOverride = (alias: string, rawValue: number) => {
+    const nextOverride = normalizeSegmentKOverride(rawValue);
+    const nextOverrides = { ...(draftConfig.segment_k_overrides ?? {}) };
+    if (nextOverride === null) {
+      delete nextOverrides[alias];
+    } else {
+      nextOverrides[alias] = nextOverride;
+    }
+    updateDraftConfig({ segment_k_overrides: nextOverrides, segment_k_override: null });
+  };
+
+  const resolveAliasSegmentKOverride = (sourceConfig: PipelineConfig, alias: string): number =>
+    normalizeSegmentKOverride(sourceConfig.segment_k_overrides?.[alias]) ??
+    normalizeSegmentKOverride(sourceConfig.segment_k_override) ??
+    0;
+
+  const hasPendingAliasSegmentKOverride = (alias: string): boolean =>
+    resolveAliasSegmentKOverride(draftConfig, alias) !== resolveAliasSegmentKOverride(config, alias);
+
   const renderSignalSelector = (layout: "chips" | "panel" = "chips") => {
     if (!activeProject) {
       return null;
@@ -1171,7 +1493,7 @@ export default function App() {
     return (
       <div className={panelLayout ? "signal-selector-list signal-selector-list-panel" : "signal-selector-list signal-selector-list-inline"}>
         {activeProject.datasets.map((dataset, index) => {
-          const checked = filteredAliases.includes(dataset.alias);
+          const checked = filteredDraftAliases.includes(dataset.alias);
           const color = signalColors[dataset.alias] ?? colorByIndex(index);
 
           return (
@@ -1521,6 +1843,14 @@ export default function App() {
       const kElbow = Number.isFinite(kElbowRaw) ? kElbowRaw : 1;
       const kBic = Number.isFinite(kBicRaw) ? kBicRaw : 1;
       const selectedK = Number.isFinite(selectedKRaw) ? selectedKRaw : kElbow;
+      const showSeparateSelectedOnCost = selectedK !== kElbow;
+      const showSeparateSelectedOnBic = selectedK !== kBic;
+      const costElbowLabel = showSeparateSelectedOnCost
+        ? `${t.signalElbowK}: ${kElbow}`
+        : `${t.signalElbowK}: ${kElbow} | ${t.signalBestK}: ${selectedK}`;
+      const bicPrimaryLabel = showSeparateSelectedOnBic
+        ? `${t.signalBicK}: ${kBic}`
+        : `${t.signalBicK}: ${kBic} | ${t.signalBestK}: ${selectedK}`;
 
       const signalOption: EChartsOption = {
         animation: false,
@@ -1599,9 +1929,22 @@ export default function App() {
             markLine: {
               silent: true,
               symbol: ["none", "none"],
-              lineStyle: { color: "#005f73", type: "dashed", width: 1 },
-              label: { formatter: `${kElbow}` },
-              data: [{ xAxis: kElbow }]
+              data: [
+                {
+                  xAxis: kElbow,
+                  lineStyle: { color: "#005f73", type: "dashed" as const, width: 1 },
+                  label: { formatter: costElbowLabel }
+                },
+                ...(showSeparateSelectedOnCost
+                  ? [
+                      {
+                        xAxis: selectedK,
+                        lineStyle: { color: "#9b2226", type: "dashed" as const, width: 1.4 },
+                        label: { formatter: `${t.signalBestK}: ${selectedK}` }
+                      }
+                    ]
+                  : [])
+              ]
             },
             data: costPoints
           }
@@ -1643,9 +1986,22 @@ export default function App() {
             markLine: {
               silent: true,
               symbol: ["none", "none"],
-              lineStyle: { color: "#bb3e03", type: "dashed", width: 1 },
-              label: { formatter: `${kBic}` },
-              data: [{ xAxis: kBic }]
+              data: [
+                {
+                  xAxis: kBic,
+                  lineStyle: { color: "#bb3e03", type: "dashed" as const, width: 1 },
+                  label: { formatter: bicPrimaryLabel }
+                },
+                ...(showSeparateSelectedOnBic
+                  ? [
+                      {
+                        xAxis: selectedK,
+                        lineStyle: { color: "#9b2226", type: "dashed" as const, width: 1.4 },
+                        label: { formatter: `${t.signalBestK}: ${selectedK}` }
+                      }
+                    ]
+                  : [])
+              ]
             },
             data: bicPoints
           }
@@ -1663,7 +2019,7 @@ export default function App() {
         bicOption,
       };
     });
-  }, [scalingEnabled, segments, signalColors, visibleRangeFrom, visibleRangeTo]);
+  }, [scalingEnabled, segments, signalColors, t.signalBestK, t.signalBicK, t.signalElbowK, visibleRangeFrom, visibleRangeTo]);
 
   const consensusChartOption = useMemo<EChartsOption | null>(() => {
     if (!segments?.consensus_chart || segments.consensus_chart.x.length === 0) {
@@ -1832,7 +2188,7 @@ export default function App() {
                       <div className="section-heading-main">
                         <h4>{t.selectedSignals}</h4>
                         <span className="selection-count">
-                          {filteredAliases.length}/{totalSignalCount}
+                          {filteredDraftAliases.length}/{totalSignalCount}
                         </span>
                       </div>
                       <InfoTip content={t.visibleSignalsHint} label={t.infoAriaLabel} />
@@ -1858,7 +2214,7 @@ export default function App() {
                         value={visibleRangeFrom}
                         onChange={(event) => {
                           const next = clampRange(Number(event.target.value), minRange, visibleRangeTo);
-                          updateConfig({ time_range_from: next });
+                          updateDraftConfig({ time_range_from: next });
                         }}
                       />
                     </label>
@@ -1876,10 +2232,41 @@ export default function App() {
                         value={visibleRangeTo}
                         onChange={(event) => {
                           const next = clampRange(Number(event.target.value), visibleRangeFrom, maxRange);
-                          updateConfig({ time_range_to: next });
+                          updateDraftConfig({ time_range_to: next });
                         }}
                       />
                     </label>
+                  </div>
+
+                  <div className="control-group">
+                    <div className="control-heading">
+                      <h4>{t.cleanFiltersTitle}</h4>
+                      <InfoTip content={t.cleanFiltersHint} label={t.infoAriaLabel} />
+                    </div>
+                    <div className="clean-filter-list">
+                      {cleaningFilterControls.map((filter) => {
+                        const checked = Boolean(draftConfig[filter.key]);
+                        const tooltipContent = `${filter.description} ${filter.hint}`.trim();
+                        return (
+                          <label className={`clean-filter-option${checked ? " is-enabled" : ""}`} key={filter.key}>
+                            <input
+                              className="clean-filter-checkbox"
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(event) =>
+                                updateDraftConfig({ [filter.key]: event.target.checked } as Pick<PipelineConfig, CleaningFilterConfigKey>)
+                              }
+                            />
+                            <span className="clean-filter-content">
+                              <span className="clean-filter-title-row">
+                                <span className="clean-filter-title">{filter.title}</span>
+                                <InfoTip content={tooltipContent} label={t.infoAriaLabel} />
+                              </span>
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
                   </div>
 
                   <div className="control-group">
@@ -1900,7 +2287,7 @@ export default function App() {
                           step={1}
                           value={medianKernelSliderValue}
                           onChange={(event) =>
-                            updateConfig({ median_kernel: normalizeMedianKernel(Number(event.target.value)) })
+                            updateDraftConfig({ median_kernel: normalizeMedianKernel(Number(event.target.value)) })
                           }
                         />
                         <input
@@ -1911,11 +2298,16 @@ export default function App() {
                           step={1}
                           value={medianKernelSliderValue}
                           onChange={(event) =>
-                            updateConfig({ median_kernel: normalizeMedianKernel(Number(event.target.value)) })
+                            updateDraftConfig({ median_kernel: normalizeMedianKernel(Number(event.target.value)) })
                           }
                         />
                       </div>
                     </label>
+                  </div>
+                  <div className="control-apply-row">
+                    <button onClick={applyConfigChanges} disabled={!hasPendingConfigChanges || analysisActionsDisabled}>
+                      {t.applySettings}
+                    </button>
                   </div>
                 </div>
               </section>
@@ -1931,7 +2323,7 @@ export default function App() {
                       <div className="section-heading-main">
                         <h4>{t.selectedSignals}</h4>
                         <span className="selection-count">
-                          {filteredAliases.length}/{totalSignalCount}
+                          {filteredDraftAliases.length}/{totalSignalCount}
                         </span>
                       </div>
                       <InfoTip content={t.scalingSignalsHint} label={t.infoAriaLabel} />
@@ -1947,28 +2339,37 @@ export default function App() {
                     <label>
                       <div className="slider-label-row">
                         <span>{t.downsampleFactor}</span>
-                        <strong className="control-value">{Math.max(1, config.downsample_factor)}</strong>
+                        <strong className="control-value">{normalizeDownsampleIntervalSeconds(draftConfig.downsample_interval_seconds)}</strong>
                       </div>
                       <div className="range-input-row">
                         <input
                           type="range"
                           min={1}
-                          max={500}
+                          max={120}
                           step={1}
-                          value={Math.max(1, config.downsample_factor)}
-                          onChange={(event) => updateConfig({ downsample_factor: Number(event.target.value) })}
+                          value={normalizeDownsampleIntervalSeconds(draftConfig.downsample_interval_seconds)}
+                          onChange={(event) =>
+                            updateDraftConfig({ downsample_interval_seconds: normalizeDownsampleIntervalSeconds(Number(event.target.value)) })
+                          }
                         />
                         <input
                           className="range-value-input"
                           type="number"
                           min={1}
-                          max={500}
+                          max={120}
                           step={1}
-                          value={Math.max(1, config.downsample_factor)}
-                          onChange={(event) => updateConfig({ downsample_factor: Number(event.target.value) })}
+                          value={normalizeDownsampleIntervalSeconds(draftConfig.downsample_interval_seconds)}
+                          onChange={(event) =>
+                            updateDraftConfig({ downsample_interval_seconds: normalizeDownsampleIntervalSeconds(Number(event.target.value)) })
+                          }
                         />
                       </div>
                     </label>
+                  </div>
+                  <div className="control-apply-row">
+                    <button onClick={applyConfigChanges} disabled={!hasPendingConfigChanges || analysisActionsDisabled}>
+                      {t.applySettings}
+                    </button>
                   </div>
                 </div>
               </section>
@@ -1984,10 +2385,10 @@ export default function App() {
                       <div className="section-heading-main">
                         <h4>{t.selectedSignals}</h4>
                         <span className="selection-count">
-                          {filteredAliases.length}/{totalSignalCount}
+                          {filteredDraftAliases.length}/{totalSignalCount}
                         </span>
                       </div>
-                      <InfoTip content={t.analysisSignalsHint} label={t.infoAriaLabel} />
+                      <InfoTip content={`${t.analysisSignalsHint} ${t.segmentKPerSignalHint}`} label={t.infoAriaLabel} />
                     </div>
                     {renderSignalSelector("panel")}
                   </div>
@@ -2001,18 +2402,23 @@ export default function App() {
                       <label className="slider-control">
                         <div className="slider-label-row">
                           <span>{t.segmentWindow}</span>
-                          <strong className="control-value">{config.segment_width}</strong>
+                          <strong className="control-value">{draftConfig.segment_width}</strong>
                         </div>
                         <input
                           type="number"
                           min={2}
                           step={1}
                           disabled={analysisActionsDisabled}
-                          value={config.segment_width}
-                          onChange={(event) => updateConfig({ segment_width: Number(event.target.value) })}
+                          value={draftConfig.segment_width}
+                          onChange={(event) => updateDraftConfig({ segment_width: Number(event.target.value) })}
                         />
                       </label>
                     </div>
+                  </div>
+                  <div className="control-apply-row">
+                    <button onClick={applyConfigChanges} disabled={!hasPendingConfigChanges || analysisActionsDisabled}>
+                      {t.applySettings}
+                    </button>
                   </div>
                 </div>
               </section>
@@ -2156,7 +2562,7 @@ export default function App() {
                               value={color}
                               aria-label={t.signalColor}
                               onChange={(event) => {
-                                updateConfig({
+                                updateDraftConfig({
                                   signal_colors: {
                                     ...signalColors,
                                     [dataset.alias]: event.target.value
@@ -2235,7 +2641,7 @@ export default function App() {
                   <div className="section-heading-main">
                     <h4>{t.selectedSignals}</h4>
                     <span className="selection-count">
-                      {filteredAliases.length}/{totalSignalCount}
+                      {filteredDraftAliases.length}/{totalSignalCount}
                     </span>
                   </div>
                   {renderSignalSelector()}
@@ -2251,6 +2657,7 @@ export default function App() {
                     </div>
                   </div>
                   {renderProcessedPlots("clean", false, "stacked")}
+                  {renderCleaningSummary()}
                 </div>
               )}
 
@@ -2263,17 +2670,28 @@ export default function App() {
                     </div>
                   </div>
                   {renderProcessedPlots(scalingEnabled ? "scaled" : "clean", true)}
+                  {renderScaleDownsampleInfo()}
                 </div>
               )}
 
               {currentStep === "analysis" && (
                 <div className="stack">
                   <div className="section-heading-main">
-                    <button onClick={() => void runSegmentation("manual")} disabled={analysisActionsDisabled}>
+                    <button onClick={() => void runSegmentation("manual")} disabled={analysisActionsDisabled || hasPendingConfigChanges}>
                       {t.runSegmentation}
                     </button>
                     <InfoTip content={t.analysisStepHint} label={t.infoAriaLabel} />
                   </div>
+                  {hasPendingConfigChanges && (
+                    <>
+                      <p className="muted">{t.pendingApplyNotice}</p>
+                      <div className="control-apply-row">
+                        <button onClick={applyConfigChanges} disabled={analysisActionsDisabled}>
+                          {t.applySettings}
+                        </button>
+                      </div>
+                    </>
+                  )}
 
                   {segments ? (
                     <>
@@ -2344,13 +2762,45 @@ export default function App() {
                           </div>
                           {!isAnalysisSectionCollapsed("signalSegmentation") && (
                             <div className="signal-diagnostic-grid">
-                              {signalDiagnosticPanels.map((panel) => (
+                              {signalDiagnosticPanels.map((panel) => {
+                                const aliasOverride = resolveAliasSegmentKOverride(draftConfig, panel.alias);
+                                const aliasHasPendingOverride = hasPendingAliasSegmentKOverride(panel.alias);
+                                return (
                                 <div className="plot-card signal-diagnostic-card" key={`signal-diagnostic-${panel.alias}`}>
                                   <div className="signal-diagnostic-header">
                                     <h4>{panel.alias}</h4>
-                                    <p className="muted">
-                                      {t.signalBestK}: {panel.selectedK} | {t.signalElbowK}: {panel.kElbow} | {t.signalBicK}: {panel.kBic}
-                                    </p>
+                                    <div className="signal-diagnostic-header-meta">
+                                      <p className="muted">
+                                        {t.signalBestK}: {panel.selectedK} | {t.signalElbowK}: {panel.kElbow} | {t.signalBicK}: {panel.kBic}
+                                      </p>
+                                      <div className="signal-diagnostic-k-control">
+                                        <div className="slider-label-row">
+                                          <span>{t.segmentKOverride}</span>
+                                          <strong className="control-value">
+                                            {aliasOverride > 0 ? aliasOverride : t.segmentKOverrideAuto}
+                                          </strong>
+                                        </div>
+                                        <input
+                                          type="range"
+                                          min={0}
+                                          max={MAX_MANUAL_SEGMENT_K}
+                                          step={1}
+                                          disabled={analysisActionsDisabled}
+                                          value={aliasOverride}
+                                          onChange={(event) => updateAliasSegmentKOverride(panel.alias, Number(event.target.value))}
+                                        />
+                                        <div className="signal-diagnostic-k-actions">
+                                          <button
+                                            type="button"
+                                            className="inline-action-button"
+                                            onClick={applyConfigChanges}
+                                            disabled={analysisActionsDisabled || !aliasHasPendingOverride}
+                                          >
+                                            {t.applySettings}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
                                   </div>
                                   <div className="signal-diagnostic-charts">
                                     <div className="signal-diagnostic-chart-card">
@@ -2401,7 +2851,8 @@ export default function App() {
                                     </tbody>
                                   </table>
                                 </div>
-                              ))}
+                                );
+                              })}
                             </div>
                           )}
                           {consensusChartOption && (
@@ -2439,7 +2890,7 @@ export default function App() {
                   <div className="plot-card analysis-section">
                     <div className="analysis-section-header">
                       <div className="section-heading-main">
-                        <button onClick={runCorrelations} disabled={analysisActionsDisabled}>
+                        <button onClick={runCorrelations} disabled={analysisActionsDisabled || hasPendingConfigChanges}>
                           {t.runCorrelations}
                         </button>
                         <InfoTip content={t.correlationsHint} label={t.infoAriaLabel} />
@@ -2505,7 +2956,7 @@ export default function App() {
                   <div className="plot-card analysis-section">
                     <div className="analysis-section-header">
                       <div className="section-heading-main">
-                        <button onClick={runTrends} disabled={analysisActionsDisabled}>
+                        <button onClick={runTrends} disabled={analysisActionsDisabled || hasPendingConfigChanges}>
                           {t.runTrends}
                         </button>
                         <InfoTip content={t.trendsHint} label={t.infoAriaLabel} />
@@ -2529,7 +2980,10 @@ export default function App() {
                   <div className="plot-card analysis-section">
                     <div className="analysis-section-header">
                       <div className="section-heading-main">
-                        <button onClick={runExport} disabled={analysisActionsDisabled || selectedSegmentNumbers.length === 0}>
+                        <button
+                          onClick={runExport}
+                          disabled={analysisActionsDisabled || hasPendingConfigChanges || selectedSegmentNumbers.length === 0}
+                        >
                           {t.runExport}
                         </button>
                         <InfoTip content={t.exportHint} label={t.infoAriaLabel} />

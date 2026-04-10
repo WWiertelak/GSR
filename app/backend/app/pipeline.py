@@ -41,9 +41,31 @@ class DatasetPipelineState:
 
 
 @dataclass
+class DatasetCleaningSummary:
+    alias: str
+    synced_points: int
+    artifact_rejected_points: int
+    outside_time_window_points: int
+    in_time_window_points: int
+
+
+@dataclass
+class PipelineCleaningSummaryTotals:
+    synced_points: int
+    artifact_rejected_points: int
+    outside_time_window_points: int
+    in_time_window_points: int
+    merged_points_before_downsampling: int
+    merged_points_after_downsampling: int
+    downsampled_points: int
+
+
+@dataclass
 class PipelineResult:
     aliases: list[str]
     dataset_states: dict[str, DatasetPipelineState]
+    cleaning_summary_by_alias: dict[str, DatasetCleaningSummary]
+    cleaning_summary_totals: PipelineCleaningSummaryTotals
     merged_scaled: pd.DataFrame
     merged_decimated: pd.DataFrame
     alias_diagnostics: dict[str, dict[str, Any]]
@@ -98,6 +120,24 @@ def _downsample_factor(preferred: int, signal_len: int) -> int:
     return factor
 
 
+def _should_use_legacy_downsample_factor(config: PipelineConfig) -> bool:
+    # Backward compatibility mode for projects/clients that only set sample-based factor.
+    return (
+        "downsample_interval_seconds" not in config.model_fields_set
+        and "downsample_factor" in config.model_fields_set
+    )
+
+
+def _resolve_downsample_interval_seconds(config: PipelineConfig) -> float:
+    return float(max(1, int(config.downsample_interval_seconds)))
+
+
+def _equivalent_downsample_factor(source_len: int, downsampled_len: int) -> int:
+    if source_len <= 0 or downsampled_len <= 0:
+        return 1
+    return max(1, int(round(float(source_len) / float(downsampled_len))))
+
+
 def _downsample_indexes(signal_len: int, factor: int) -> np.ndarray:
     if signal_len <= 0:
         return np.array([], dtype=int)
@@ -112,12 +152,73 @@ def _downsample_indexes(signal_len: int, factor: int) -> np.ndarray:
     return indexes
 
 
-def _detect_outliers_pilot(values: np.ndarray) -> np.ndarray:
+def _build_decimated_frame_from_indexes(
+    merged: pd.DataFrame,
+    aliases: list[str],
+    indexes: np.ndarray,
+) -> pd.DataFrame:
+    merged_decimated = pd.DataFrame(
+        {
+            "time": merged["relative_time"].iloc[indexes].to_numpy(dtype=float),
+            "marker": merged["marker"].iloc[indexes].astype(str).to_numpy(),
+        }
+    )
+    for alias in aliases:
+        signal = merged[f"microsiemens_{alias}"].to_numpy(dtype=float)
+        merged_decimated[f"microsiemens_{alias}"] = signal[indexes]
+    return merged_decimated
+
+
+def _build_decimated_frame_by_interval(
+    merged: pd.DataFrame,
+    aliases: list[str],
+    interval_seconds: float,
+) -> pd.DataFrame:
+    if merged.empty:
+        return pd.DataFrame(columns=["time", "marker", *[f"microsiemens_{alias}" for alias in aliases]])
+
+    interval_minutes = max(float(interval_seconds), 1e-9) / 60.0
+    relative_time = merged["relative_time"].to_numpy(dtype=float)
+    anchor = float(relative_time[0])
+    # Group points into consecutive fixed-width time buckets.
+    bucket = np.floor(((relative_time - anchor) / interval_minutes) + 1e-9).astype(int)
+
+    working = merged[["relative_time", "marker", *[f"microsiemens_{alias}" for alias in aliases]]].copy()
+    working["_bucket"] = bucket
+
+    agg_spec: dict[str, str] = {
+        "relative_time": "mean",
+        "marker": "first",
+    }
+    for alias in aliases:
+        agg_spec[f"microsiemens_{alias}"] = "mean"
+
+    grouped = working.groupby("_bucket", sort=True, as_index=False).agg(agg_spec)
+    merged_decimated = pd.DataFrame(
+        {
+            "time": grouped["relative_time"].to_numpy(dtype=float),
+            "marker": grouped["marker"].astype(str).to_numpy(),
+        }
+    )
+    for alias in aliases:
+        merged_decimated[f"microsiemens_{alias}"] = grouped[f"microsiemens_{alias}"].to_numpy(dtype=float)
+
+    return merged_decimated
+
+
+def _detect_outlier_masks_pilot(values: np.ndarray) -> dict[str, np.ndarray]:
     finite = np.isfinite(values)
-    mask = ~finite
+    invalid_mask = ~finite
 
     if not finite.any():
-        return mask
+        false_mask = np.zeros_like(values, dtype=bool)
+        return {
+            "invalid": invalid_mask,
+            "physical": false_mask,
+            "zscore": false_mask,
+            "jump": false_mask,
+            "iqr": false_mask,
+        }
 
     # Physical range for GSR in microsiemens.
     physical_mask = finite & ((values < PHYSIO_MIN_US) | (values > PHYSIO_MAX_US))
@@ -151,15 +252,41 @@ def _detect_outliers_pilot(values: np.ndarray) -> np.ndarray:
     else:
         iqr_mask = np.zeros_like(values, dtype=bool)
 
-    return mask | physical_mask | zscore_mask | jump_mask | iqr_mask
+    return {
+        "invalid": invalid_mask,
+        "physical": physical_mask,
+        "zscore": zscore_mask,
+        "jump": jump_mask,
+        "iqr": iqr_mask,
+    }
 
 
-def _pilot_clean_signal(values: np.ndarray, config: PipelineConfig) -> np.ndarray:
+def _detect_outliers_pilot(values: np.ndarray, config: PipelineConfig | None = None) -> np.ndarray:
+    masks = _detect_outlier_masks_pilot(values)
+    invalid_mask = masks["invalid"]
+
+    if config is None:
+        return invalid_mask | masks["physical"] | masks["zscore"] | masks["jump"] | masks["iqr"]
+
+    outlier_mask = invalid_mask.copy()
+    if bool(config.clean_filter_physiological_range):
+        outlier_mask |= masks["physical"]
+    if bool(config.clean_filter_zscore):
+        outlier_mask |= masks["zscore"]
+    if bool(config.clean_filter_jump):
+        outlier_mask |= masks["jump"]
+    if bool(config.clean_filter_iqr):
+        outlier_mask |= masks["iqr"]
+    return outlier_mask
+
+
+def _pilot_clean_signal(values: np.ndarray, config: PipelineConfig) -> tuple[np.ndarray, int]:
     values = np.asarray(values, dtype=float)
     if values.size == 0:
-        return values
+        return values, 0
 
-    outliers = _detect_outliers_pilot(values)
+    outliers = _detect_outliers_pilot(values, config=config)
+    artifact_rejected_points = int(np.count_nonzero(outliers))
     cleaned = values.copy()
     cleaned[outliers] = np.nan
 
@@ -172,7 +299,7 @@ def _pilot_clean_signal(values: np.ndarray, config: PipelineConfig) -> np.ndarra
     cleaned = series.to_numpy(dtype=float)
 
     normalized_cutoff = FILTER_CUTOFF / (FILTER_FS / 2.0)
-    if 0.0 < normalized_cutoff < 1.0 and cleaned.size >= 16:
+    if bool(config.clean_filter_butterworth) and 0.0 < normalized_cutoff < 1.0 and cleaned.size >= 16:
         b, a = butter(FILTER_ORDER, normalized_cutoff, btype="low", analog=False)
         padlen = 3 * (max(len(a), len(b)) - 1)
         if cleaned.size > padlen:
@@ -186,7 +313,7 @@ def _pilot_clean_signal(values: np.ndarray, config: PipelineConfig) -> np.ndarra
         if kernel > 1:
             cleaned = medfilt(cleaned, kernel_size=kernel)
 
-    return cleaned
+    return cleaned, artifact_rejected_points
 
 
 def _estimate_step_seconds(time_minutes: np.ndarray) -> float:
@@ -294,7 +421,7 @@ def _elbow_k(ks: list[int], costs: list[float]) -> int:
     return ks[int(np.argmax(distances))]
 
 
-def _compute_k_diagnostics(signal: np.ndarray, window_samples: int) -> dict[str, Any]:
+def _compute_k_diagnostics(signal: np.ndarray, window_samples: int, manual_k_override: int | None = None) -> dict[str, Any]:
     signal = np.asarray(signal, dtype=float)
     n = signal.size
 
@@ -344,7 +471,10 @@ def _compute_k_diagnostics(signal: np.ndarray, window_samples: int) -> dict[str,
     diagnostics["k_elbow"] = _elbow_k(ks, costs)
     diagnostics["k_bic"] = ks[int(np.argmin(np.asarray(bics, dtype=float)))]
 
-    selected_k = diagnostics["k_elbow"]
+    if manual_k_override is not None and manual_k_override > 0:
+        selected_k = int(np.clip(int(manual_k_override), ks[0], ks[-1]))
+    else:
+        selected_k = diagnostics["k_elbow"]
     diagnostics["selected_k"] = selected_k
     try:
         selected_bkps = algo.predict(n_bkps=selected_k)
@@ -629,6 +759,7 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
         raise PipelineError("Datasets do not overlap in time")
 
     dataset_states: dict[str, DatasetPipelineState] = {}
+    cleaning_summary_by_alias: dict[str, DatasetCleaningSummary] = {}
     for alias in aliases:
         raw_df = parsed[alias].copy()
         synced = raw_df[(raw_df["time"] >= start_time) & (raw_df["time"] <= stop_time)].reset_index(drop=True)
@@ -638,7 +769,10 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
         synced["relative_time"] = (synced["time"] - synced["time"].iloc[0]).dt.total_seconds() / 60.0
 
         clean = synced.copy()
-        clean["microsiemens"] = _pilot_clean_signal(clean["microsiemens"].to_numpy(dtype=float), config)
+        cleaned_values, artifact_rejected_points = _pilot_clean_signal(clean["microsiemens"].to_numpy(dtype=float), config)
+        clean["microsiemens"] = cleaned_values
+
+        synced_points = int(len(synced))
 
         ranged = clean
         if config.time_range_from is not None:
@@ -648,6 +782,9 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
         ranged = ranged.reset_index(drop=True)
         if ranged.empty:
             raise PipelineError(f"Dataset {alias} is empty after applying time range")
+
+        in_time_window_points = int(len(ranged))
+        outside_time_window_points = max(0, synced_points - in_time_window_points)
 
         scaled = ranged.copy()
         if bool(config.scaling_enabled):
@@ -660,6 +797,13 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
             synced=synced,
             clean=clean,
             scaled=scaled,
+        )
+        cleaning_summary_by_alias[alias] = DatasetCleaningSummary(
+            alias=alias,
+            synced_points=synced_points,
+            artifact_rejected_points=artifact_rejected_points,
+            outside_time_window_points=outside_time_window_points,
+            in_time_window_points=in_time_window_points,
         )
 
     alias_step_minutes = {
@@ -707,25 +851,39 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
     merged = merged.sort_values("relative_time").reset_index(drop=True)
     merged["relative_time"] = merged["relative_time"].astype(float)
     merged["marker"] = merged["marker"].astype(str)
+    merged_points_before_downsampling = int(len(merged))
 
-    preferred_factor = config.downsample_factor if bool(config.scaling_enabled) else 1
-    factor = _downsample_factor(preferred_factor, len(merged))
-    downsampled_indexes = _downsample_indexes(len(merged), factor)
-    if len(downsampled_indexes) < 2:
+    if not bool(config.scaling_enabled):
+        factor = 1
+        downsampled_indexes = _downsample_indexes(len(merged), factor)
+        merged_decimated = _build_decimated_frame_from_indexes(merged, aliases, downsampled_indexes)
+    elif _should_use_legacy_downsample_factor(config):
+        factor = _downsample_factor(config.downsample_factor, len(merged))
+        downsampled_indexes = _downsample_indexes(len(merged), factor)
+        merged_decimated = _build_decimated_frame_from_indexes(merged, aliases, downsampled_indexes)
+    else:
+        downsample_interval_seconds = _resolve_downsample_interval_seconds(config)
+        merged_decimated = _build_decimated_frame_by_interval(
+            merged,
+            aliases,
+            downsample_interval_seconds,
+        )
+        factor = _equivalent_downsample_factor(len(merged), len(merged_decimated))
+    if len(merged_decimated) < 2:
         raise PipelineError("Not enough points for segmentation")
 
-    merged_decimated = pd.DataFrame(
-        {
-            # Keep time/marker anchored to regularly sampled source points.
-            "time": merged["relative_time"].iloc[downsampled_indexes].to_numpy(dtype=float),
-            "marker": merged["marker"].iloc[downsampled_indexes].astype(str).to_numpy(),
-        }
+    merged_points_after_downsampling = int(len(merged_decimated))
+    downsampled_points = max(0, merged_points_before_downsampling - merged_points_after_downsampling)
+
+    cleaning_summary_totals = PipelineCleaningSummaryTotals(
+        synced_points=sum(summary.synced_points for summary in cleaning_summary_by_alias.values()),
+        artifact_rejected_points=sum(summary.artifact_rejected_points for summary in cleaning_summary_by_alias.values()),
+        outside_time_window_points=sum(summary.outside_time_window_points for summary in cleaning_summary_by_alias.values()),
+        in_time_window_points=sum(summary.in_time_window_points for summary in cleaning_summary_by_alias.values()),
+        merged_points_before_downsampling=merged_points_before_downsampling,
+        merged_points_after_downsampling=merged_points_after_downsampling,
+        downsampled_points=downsampled_points,
     )
-    for alias in aliases:
-        signal = merged[f"microsiemens_{alias}"].to_numpy(dtype=float)
-        # Downsampling should preserve exact sampled values used in preview.
-        decimated_signal = signal[downsampled_indexes]
-        merged_decimated[f"microsiemens_{alias}"] = decimated_signal
 
     step_seconds = _estimate_step_seconds(merged_decimated["time"].to_numpy(dtype=float))
     segment_width_seconds = float(max(1, int(config.segment_width)))
@@ -739,12 +897,23 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
     alias_diagnostics: dict[str, dict[str, Any]] = {}
 
     sigma_seconds = max(2.0, segment_width_seconds / 2.0)
+    segment_k_override = int(config.segment_k_override) if config.segment_k_override is not None else None
+    raw_overrides = config.segment_k_overrides or {}
+    segment_k_overrides: dict[str, int] = {}
+    for alias_key, raw_value in raw_overrides.items():
+        try:
+            numeric_value = int(raw_value)
+        except (TypeError, ValueError):
+            continue
+        if numeric_value > 0:
+            segment_k_overrides[str(alias_key)] = numeric_value
 
     for alias in aliases:
         signal = merged_decimated[f"microsiemens_{alias}"].to_numpy(dtype=float)
         curve = _change_intensity_curve(signal, window_samples)
         smoothed_curve = _smooth_curve(curve, sigma_seconds=sigma_seconds, step_seconds=step_seconds)
-        diagnostics = _compute_k_diagnostics(signal, window_samples)
+        manual_k_override = segment_k_overrides.get(alias, segment_k_override)
+        diagnostics = _compute_k_diagnostics(signal, window_samples, manual_k_override=manual_k_override)
 
         alias_breakpoints[alias] = diagnostics["breakpoints"]
         alias_curves[alias] = smoothed_curve
@@ -787,6 +956,8 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
     return PipelineResult(
         aliases=aliases,
         dataset_states=dataset_states,
+        cleaning_summary_by_alias=cleaning_summary_by_alias,
+        cleaning_summary_totals=cleaning_summary_totals,
         merged_scaled=merged,
         merged_decimated=merged_decimated,
         alias_diagnostics=alias_diagnostics,
@@ -815,6 +986,23 @@ def serialize_preview(result: PipelineResult, max_points: int | None = None) -> 
             }
         )
 
+    per_alias_summary: list[dict[str, Any]] = []
+    for alias in result.aliases:
+        summary = result.cleaning_summary_by_alias.get(alias)
+        if summary is None:
+            continue
+        per_alias_summary.append(
+            {
+                "alias": summary.alias,
+                "synced_points": int(summary.synced_points),
+                "artifact_rejected_points": int(summary.artifact_rejected_points),
+                "outside_time_window_points": int(summary.outside_time_window_points),
+                "in_time_window_points": int(summary.in_time_window_points),
+            }
+        )
+
+    totals = result.cleaning_summary_totals
+
     preview_range_from = max(float(state.clean["relative_time"].min()) for state in result.dataset_states.values())
     preview_range_to = min(float(state.clean["relative_time"].max()) for state in result.dataset_states.values())
 
@@ -824,6 +1012,18 @@ def serialize_preview(result: PipelineResult, max_points: int | None = None) -> 
         "range": {
             "from": preview_range_from,
             "to": preview_range_to,
+        },
+        "cleaning_summary": {
+            "per_alias": per_alias_summary,
+            "totals": {
+                "synced_points": int(totals.synced_points),
+                "artifact_rejected_points": int(totals.artifact_rejected_points),
+                "outside_time_window_points": int(totals.outside_time_window_points),
+                "in_time_window_points": int(totals.in_time_window_points),
+                "merged_points_before_downsampling": int(totals.merged_points_before_downsampling),
+                "merged_points_after_downsampling": int(totals.merged_points_after_downsampling),
+                "downsampled_points": int(totals.downsampled_points),
+            },
         },
     }
 

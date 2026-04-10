@@ -10,8 +10,16 @@ class PipelineConfig(BaseModel):
     median_kernel: int = 0
     scaling_enabled: bool = False
     scaling_method: Literal["minmax"] = "minmax"
+    clean_filter_physiological_range: bool = True
+    clean_filter_zscore: bool = True
+    clean_filter_jump: bool = True
+    clean_filter_iqr: bool = True
+    clean_filter_butterworth: bool = True
     segment_width: int = 30
+    segment_k_override: int | None = None
+    segment_k_overrides: dict[str, int] = Field(default_factory=dict)
     cluster_tolerance_seconds: float = 15.0
+    downsample_interval_seconds: int = 1
     downsample_factor: int = 100
     time_range_from: float | None = None
     time_range_to: float | None = None

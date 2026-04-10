@@ -19,7 +19,7 @@ os.environ["STORAGE_ROOT"] = str(TEST_STORAGE_ROOT)
 
 from app.db import Base, SessionLocal, engine  # noqa: E402
 from app.main import app  # noqa: E402
-from app.models import AnalysisRun  # noqa: E402
+from app.models import AnalysisRun, Project  # noqa: E402
 
 from .test_helpers import build_esense_csv  # noqa: E402
 
@@ -175,6 +175,56 @@ def test_segment_analysis_reuses_cached_artifact(client: TestClient, tmp_path: P
     assert runs[0].artifact_path is not None
 
 
+def test_segment_cache_invalidates_when_manual_k_override_changes(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Segment K Override", "description": "segment cache key", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "segment-k-a.csv"
+    file_b = tmp_path / "segment-k-b.csv"
+    build_esense_csv(file_a, rows=260, seed_offset=0.0)
+    build_esense_csv(file_b, rows=260, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    payload_k3 = {
+        "config": {
+            "scaling_enabled": True,
+            "segment_width": 5,
+            "segment_k_overrides": {"A": 3, "B": 3},
+        }
+    }
+    first = client.post(f"/projects/{project_id}/analysis/segment", json=payload_k3)
+    assert first.status_code == 200
+    first_run_id = first.json()["run"]["id"]
+
+    second = client.post(f"/projects/{project_id}/analysis/segment", json=payload_k3)
+    assert second.status_code == 200
+    assert second.json()["run"]["id"] == first_run_id
+
+    payload_k12 = {
+        "config": {
+            "scaling_enabled": True,
+            "segment_width": 5,
+            "segment_k_overrides": {"A": 12, "B": 3},
+        }
+    }
+    changed = client.post(f"/projects/{project_id}/analysis/segment", json=payload_k12)
+    assert changed.status_code == 200
+    assert changed.json()["run"]["id"] != first_run_id
+
+
 def test_segment_traces_match_scaled_preview_samples(client: TestClient, tmp_path: Path) -> None:
     project_response = client.post(
         "/projects",
@@ -272,6 +322,59 @@ def test_preview_reuses_cached_artifact_and_invalidates_on_config_change(client:
             select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "preview")
         ).all()
     assert len(preview_runs_after_change) == 2
+
+
+def test_preview_cache_invalidates_when_clean_filter_toggle_changes(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Preview Filter Toggle", "description": "preview toggle cache", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "preview-toggle-a.csv"
+    file_b = tmp_path / "preview-toggle-b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    base_payload = {"config": {"scaling_enabled": True, "clean_filter_iqr": True}}
+    first = client.post(f"/projects/{project_id}/pipeline/preview", json=base_payload)
+    assert first.status_code == 200
+    with SessionLocal() as db:
+        preview_runs = db.scalars(
+            select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "preview")
+        ).all()
+    assert len(preview_runs) == 1
+    first_run_id = preview_runs[0].id
+
+    second = client.post(f"/projects/{project_id}/pipeline/preview", json=base_payload)
+    assert second.status_code == 200
+    with SessionLocal() as db:
+        preview_runs_after_reuse = db.scalars(
+            select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "preview")
+        ).all()
+    assert len(preview_runs_after_reuse) == 1
+    assert preview_runs_after_reuse[0].id == first_run_id
+
+    changed_payload = {"config": {"scaling_enabled": True, "clean_filter_iqr": False}}
+    changed = client.post(f"/projects/{project_id}/pipeline/preview", json=changed_payload)
+    assert changed.status_code == 200
+    with SessionLocal() as db:
+        preview_runs_after_change = db.scalars(
+            select(AnalysisRun).where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "preview")
+        ).all()
+    assert len(preview_runs_after_change) == 2
+    assert preview_runs_after_change[-1].id != first_run_id
 
 
 def test_correlations_and_trends_reuse_cached_artifacts(client: TestClient, tmp_path: Path) -> None:
@@ -401,6 +504,57 @@ def test_segment_analysis_persists_selected_pipeline_config(client: TestClient, 
     assert pipeline_config["median_kernel"] == 7
     assert pipeline_config["downsample_factor"] == 64
     assert pipeline_config["segment_width"] == 5
+
+
+def test_preview_works_for_legacy_config_without_new_filter_keys(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Legacy Config", "description": "missing filter keys", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "legacy-a.csv"
+    file_b = tmp_path / "legacy-b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0)
+    build_esense_csv(file_b, rows=220, seed_offset=0.4)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    with SessionLocal() as db:
+        project = db.get(Project, project_id)
+        assert project is not None
+        project.pipeline_config = {
+            "median_kernel": 0,
+            "scaling_enabled": True,
+            "scaling_method": "minmax",
+            "segment_width": 30,
+            "cluster_tolerance_seconds": 15.0,
+            "downsample_factor": 100,
+            "time_range_from": None,
+            "time_range_to": None,
+            "signal_colors": {},
+        }
+        db.add(project)
+        db.commit()
+
+    preview_response = client.post(f"/projects/{project_id}/pipeline/preview", json={})
+    assert preview_response.status_code == 200
+    preview_payload = preview_response.json()
+    assert preview_payload["config"]["clean_filter_physiological_range"] is True
+    assert preview_payload["config"]["clean_filter_zscore"] is True
+    assert preview_payload["config"]["clean_filter_jump"] is True
+    assert preview_payload["config"]["clean_filter_iqr"] is True
+    assert preview_payload["config"]["clean_filter_butterworth"] is True
+    assert "cleaning_summary" in preview_payload
 
 
 def test_downstream_analysis_invalidates_when_upstream_stage_changes(client: TestClient, tmp_path: Path) -> None:

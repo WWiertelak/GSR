@@ -70,11 +70,22 @@ PREVIEW_CONFIG_KEYS: tuple[str, ...] = (
     "median_kernel",
     "scaling_enabled",
     "scaling_method",
+    "clean_filter_physiological_range",
+    "clean_filter_zscore",
+    "clean_filter_jump",
+    "clean_filter_iqr",
+    "clean_filter_butterworth",
+    "downsample_interval_seconds",
     "downsample_factor",
     "time_range_from",
     "time_range_to",
 )
-SEGMENT_CONFIG_KEYS: tuple[str, ...] = ("segment_width", "cluster_tolerance_seconds")
+SEGMENT_CONFIG_KEYS: tuple[str, ...] = (
+    "segment_width",
+    "segment_k_override",
+    "segment_k_overrides",
+    "cluster_tolerance_seconds",
+)
 
 
 def _default_pipeline_config() -> dict[str, Any]:

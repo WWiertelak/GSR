@@ -4,7 +4,15 @@ export type PipelineConfig = {
   median_kernel: number;
   scaling_enabled: boolean;
   scaling_method: "minmax";
+  clean_filter_physiological_range: boolean;
+  clean_filter_zscore: boolean;
+  clean_filter_jump: boolean;
+  clean_filter_iqr: boolean;
+  clean_filter_butterworth: boolean;
+  downsample_interval_seconds: number;
   segment_width: number;
+  segment_k_override: number | null;
+  segment_k_overrides: Record<string, number>;
   cluster_tolerance_seconds: number;
   downsample_factor: number;
   time_range_from: number | null;
@@ -48,6 +56,24 @@ export type PreviewResponse = {
   range: {
     from: number;
     to: number;
+  };
+  cleaning_summary?: {
+    per_alias: Array<{
+      alias: string;
+      synced_points: number;
+      artifact_rejected_points: number;
+      outside_time_window_points: number;
+      in_time_window_points: number;
+    }>;
+    totals: {
+      synced_points: number;
+      artifact_rejected_points: number;
+      outside_time_window_points: number;
+      in_time_window_points: number;
+      merged_points_before_downsampling: number;
+      merged_points_after_downsampling: number;
+      downsampled_points: number;
+    };
   };
   datasets: Array<{
     alias: string;
@@ -208,7 +234,15 @@ export function defaultPipelineConfig(): PipelineConfig {
     median_kernel: 0,
     scaling_enabled: true,
     scaling_method: "minmax",
+    clean_filter_physiological_range: true,
+    clean_filter_zscore: true,
+    clean_filter_jump: true,
+    clean_filter_iqr: true,
+    clean_filter_butterworth: true,
+    downsample_interval_seconds: 1,
     segment_width: 30,
+    segment_k_override: null,
+    segment_k_overrides: {},
     cluster_tolerance_seconds: 15.0,
     downsample_factor: 100,
     time_range_from: null,
