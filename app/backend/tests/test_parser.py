@@ -54,3 +54,25 @@ def test_reconstructs_subsecond_time_from_second_column(tmp_path: Path) -> None:
     assert diffs[1] == 0.2
     assert diffs[2] == 0.4
     assert diffs[3] == 1.0
+
+
+def test_loads_windows_encoded_csv_with_micro_sign_in_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "windows_encoded.csv"
+    lines = [
+        "Device: test;",
+        "MAXIMUM;25.05 µS",
+        "STATISTICS;;;;;",
+        "SECOND;MICROSIEMENS;TIMESTAMP;SCR;SCR/MIN;MARKER",
+        "0;7,76;11:39:56:124;0;0;",
+        "0,2;7,71;11:39:56:324;0;0;",
+        "0,4;7,68;11:39:56:524;0;0;",
+    ]
+    path.write_text("\n".join(lines), encoding="cp1252")
+
+    frame, metadata = load_esense_csv(path)
+
+    assert len(frame) == 3
+    assert metadata["row_count"] == 3
+    assert metadata["time_column"] == "TIMESTAMP"
+    assert str(metadata["encoding"]) in {"cp1250", "cp1252", "latin-1"}
+    assert frame["second"].tolist() == [0.0, 0.2, 0.4]

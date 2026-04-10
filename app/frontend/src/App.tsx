@@ -2034,7 +2034,11 @@ export default function App() {
             )}
           </aside>
 
-          <section className={`main-panel${mainPanelBusy ? " is-busy" : ""}`} aria-busy={mainPanelBusy}>
+          <section
+            key={activeProject?.id ?? "no-project"}
+            className={`main-panel${mainPanelBusy ? " is-busy" : ""}`}
+            aria-busy={mainPanelBusy}
+          >
             {mainPanelBusy && busyProgress && (
               <div className="main-panel-overlay" role="status" aria-live="polite">
                 <div className="main-panel-overlay-card">

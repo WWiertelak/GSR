@@ -12,10 +12,10 @@ try:
 except ImportError:  # pragma: no cover - optional dependency fallback
     KneeLocator = None
 from scipy.ndimage import gaussian_filter1d
-from scipy.signal import butter, decimate, filtfilt, find_peaks, medfilt
+from scipy.signal import butter, filtfilt, find_peaks, medfilt
 from sklearn.preprocessing import MinMaxScaler
 
-from .parser import load_esense_csv
+from .parser import ParseError, load_esense_csv
 from .schemas import PipelineConfig
 
 PHYSIO_MIN_US = 0.5
@@ -104,7 +104,12 @@ def _downsample_indexes(signal_len: int, factor: int) -> np.ndarray:
     if factor <= 1:
         return np.arange(signal_len, dtype=int)
 
-    return np.arange(0, signal_len, factor, dtype=int)
+    indexes = np.arange(0, signal_len, factor, dtype=int)
+    if indexes.size == 0:
+        return np.array([signal_len - 1], dtype=int)
+    if int(indexes[-1]) != signal_len - 1:
+        indexes = np.append(indexes, signal_len - 1)
+    return indexes
 
 
 def _detect_outliers_pilot(values: np.ndarray) -> np.ndarray:
@@ -191,6 +196,16 @@ def _estimate_step_seconds(time_minutes: np.ndarray) -> float:
     positive = diffs[np.isfinite(diffs) & (diffs > 0)]
     if positive.size == 0:
         return 0.2
+    return float(np.median(positive))
+
+
+def _estimate_step_minutes(relative_time_minutes: np.ndarray) -> float:
+    if len(relative_time_minutes) < 2:
+        return 0.2 / 60.0
+    diffs = np.diff(relative_time_minutes)
+    positive = diffs[np.isfinite(diffs) & (diffs > 0)]
+    if positive.size == 0:
+        return 0.2 / 60.0
     return float(np.median(positive))
 
 
@@ -600,7 +615,12 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
     aliases = list(dataset_files.keys())
     parsed: dict[str, pd.DataFrame] = {}
     for alias, path in dataset_files.items():
-        df, _ = load_esense_csv(path)
+        try:
+            df, _ = load_esense_csv(path)
+        except FileNotFoundError as exc:
+            raise PipelineError(f"Dataset file for {alias} is missing on disk. Upload it again.") from exc
+        except ParseError as exc:
+            raise PipelineError(f"Dataset {alias} parse failed: {exc}") from exc
         parsed[alias] = df
 
     start_time = max(df["time"].min() for df in parsed.values())
@@ -633,7 +653,6 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
         if bool(config.scaling_enabled):
             scaler = MinMaxScaler()
             scaled["microsiemens"] = scaler.fit_transform(scaled[["microsiemens"]]).ravel()
-        scaled["relative_time_key"] = scaled["relative_time"].round(3)
 
         dataset_states[alias] = DatasetPipelineState(
             alias=alias,
@@ -643,34 +662,51 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
             scaled=scaled,
         )
 
-    merged: pd.DataFrame | None = None
-    for alias in aliases:
-        state = dataset_states[alias]
-        selected = state.scaled[["relative_time_key", "relative_time", "microsiemens", "marker"]].copy()
-        selected = selected.drop_duplicates(subset=["relative_time_key"], keep="first")
-        selected = selected.rename(
-            columns={
-                "microsiemens": f"microsiemens_{alias}",
-                "marker": f"marker_{alias}",
-                "relative_time": f"relative_time_{alias}",
-            }
-        )
-        if merged is None:
-            merged = selected
-        else:
-            merged = pd.merge(
-                merged,
-                selected[["relative_time_key", f"microsiemens_{alias}", f"marker_{alias}", f"relative_time_{alias}"]],
-                on="relative_time_key",
-                how="inner",
-            )
+    alias_step_minutes = {
+        alias: _estimate_step_minutes(dataset_states[alias].scaled["relative_time"].to_numpy(dtype=float))
+        for alias in aliases
+    }
 
-    if merged is None or merged.empty:
+    base_alias = aliases[0]
+    merged = (
+        dataset_states[base_alias]
+        .scaled[["relative_time", "microsiemens", "marker"]]
+        .sort_values("relative_time")
+        .reset_index(drop=True)
+        .rename(columns={"microsiemens": f"microsiemens_{base_alias}"})
+    )
+
+    for alias in aliases[1:]:
+        state = dataset_states[alias]
+        selected = (
+            state.scaled[["relative_time", "microsiemens", "marker"]]
+            .sort_values("relative_time")
+            .reset_index(drop=True)
+            .rename(
+                columns={
+                    "microsiemens": f"microsiemens_{alias}",
+                    "marker": f"marker_{alias}",
+                }
+            )
+        )
+        tolerance_minutes = max(alias_step_minutes[base_alias], alias_step_minutes[alias]) * 0.51
+        tolerance_minutes = max(tolerance_minutes, 1e-6)
+
+        merged = pd.merge_asof(
+            merged.sort_values("relative_time"),
+            selected,
+            on="relative_time",
+            direction="nearest",
+            tolerance=tolerance_minutes,
+        )
+        merged = merged.dropna(subset=[f"microsiemens_{alias}"]).reset_index(drop=True)
+
+    if merged.empty:
         raise PipelineError("No overlapping points after merge")
 
-    merged = merged.sort_values("relative_time_key").reset_index(drop=True)
-    merged["relative_time"] = merged[f"relative_time_{aliases[0]}"].astype(float)
-    merged["marker"] = merged[f"marker_{aliases[0]}"].astype(str)
+    merged = merged.sort_values("relative_time").reset_index(drop=True)
+    merged["relative_time"] = merged["relative_time"].astype(float)
+    merged["marker"] = merged["marker"].astype(str)
 
     preferred_factor = config.downsample_factor if bool(config.scaling_enabled) else 1
     factor = _downsample_factor(preferred_factor, len(merged))
@@ -687,17 +723,8 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
     )
     for alias in aliases:
         signal = merged[f"microsiemens_{alias}"].to_numpy(dtype=float)
-        if factor > 1:
-            try:
-                decimated_signal = decimate(signal, factor, zero_phase=True).astype(float)
-            except ValueError:
-                decimated_signal = signal[downsampled_indexes]
-        else:
-            decimated_signal = signal[downsampled_indexes]
-
-        # Keep lengths aligned even if scipy returns an unexpected size.
-        if decimated_signal.shape[0] != downsampled_indexes.shape[0]:
-            decimated_signal = signal[downsampled_indexes]
+        # Downsampling should preserve exact sampled values used in preview.
+        decimated_signal = signal[downsampled_indexes]
         merged_decimated[f"microsiemens_{alias}"] = decimated_signal
 
     step_seconds = _estimate_step_seconds(merged_decimated["time"].to_numpy(dtype=float))
@@ -775,12 +802,16 @@ def serialize_preview(result: PipelineResult, max_points: int | None = None) -> 
     datasets_payload: list[dict[str, Any]] = []
     for alias in result.aliases:
         state = result.dataset_states[alias]
+        scaled_frame = result.merged_decimated[["time", f"microsiemens_{alias}"]].rename(
+            columns={"time": "relative_time", f"microsiemens_{alias}": "microsiemens"}
+        )
         datasets_payload.append(
             {
                 "alias": alias,
                 "raw": _sample_points(state.raw, "time", "microsiemens", max_points),
                 "clean": _sample_points(state.clean, "relative_time", "microsiemens", max_points),
-                "scaled": _sample_points(state.scaled, "relative_time", "microsiemens", max_points),
+                # Keep scaled preview visually consistent with analysis traces.
+                "scaled": _sample_points(scaled_frame, "relative_time", "microsiemens", max_points),
             }
         )
 
