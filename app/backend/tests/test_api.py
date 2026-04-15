@@ -125,6 +125,67 @@ def test_segment_analysis_requires_scaling(client: TestClient, tmp_path: Path) -
     assert segment_response.json()["detail"] == "Enable scaling before running segmentation or segment-based analysis"
 
 
+def test_export_report_pdf_flow(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_render_report_pdf(output_path: Path, payload: dict[str, object]) -> None:
+        _ = payload
+        output_path.write_bytes(b"%PDF-1.4\n%fake\n")
+
+    monkeypatch.setattr("app.api.render_report_pdf", fake_render_report_pdf)
+
+    project_response = client.post(
+        "/projects",
+        json={"name": "PDF Project", "description": "pdf export", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "pdf-a.csv"
+    file_b = tmp_path / "pdf-b.csv"
+    build_esense_csv(file_a, rows=180, seed_offset=0.0)
+    build_esense_csv(file_b, rows=180, seed_offset=0.3)
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    report_response = client.post(
+        f"/projects/{project_id}/export/report-pdf",
+        json={
+            "config": {"scaling_enabled": True},
+            "dataset_aliases": ["A", "B"],
+            "project_name": "PDF Project",
+            "project_description": "pdf export",
+            "ui_language": "pl",
+            "generated_at": "2026-01-01T10:00:00Z",
+            "preview": {"aliases": ["A", "B"]},
+            "segments": {"segments": [{"segment_no": 1}]},
+            "correlations": {"aliases": ["A", "B"]},
+            "trends": {"segments": [{"segment_no": 1}]},
+            "chart_images": [
+                {
+                    "title": "Chart 1",
+                    "data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO0bEokAAAAASUVORK5CYII=",
+                }
+            ],
+        },
+    )
+    assert report_response.status_code == 200
+    report_payload = report_response.json()
+    assert report_payload["filename"].endswith(".pdf")
+    assert report_payload["download_url"].endswith(".pdf")
+
+    download_response = client.get(report_payload["download_url"])
+    assert download_response.status_code == 200
+    assert download_response.headers["content-type"].startswith("application/pdf")
+    assert download_response.content.startswith(b"%PDF")
+
+
 def test_segment_analysis_reuses_cached_artifact(client: TestClient, tmp_path: Path) -> None:
     project_response = client.post(
         "/projects",

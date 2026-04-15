@@ -18,6 +18,7 @@ describe("App", () => {
     clean_filter_iqr: true,
     clean_filter_butterworth: true,
     downsample_interval_seconds: 1,
+    segment_width_mode: "auto" as const,
     segment_width: 30,
     segment_k_override: null,
     segment_k_overrides: {},
@@ -144,5 +145,72 @@ describe("App", () => {
     expect(await screen.findByText("Podsumowanie odrzuceń")).toBeTruthy();
     expect(screen.getByText("Suma")).toBeTruthy();
     expect(screen.queryByText("Downsampling (wspólny): 80 -> 20 (pominięto 60)")).toBeNull();
+  });
+
+  it("shows PDF report action in analysis section", async () => {
+    const segmentPayload = {
+      run: { id: "r-seg", created_at: "2026-01-01T10:00:00Z", kind: "segment" },
+      used_downsample_factor: 1,
+      breakpoints: [],
+      segments: [],
+      traces: [],
+      signal_diagnostics: [],
+    };
+    const correlationPayload = {
+      run: { id: "r-corr", created_at: "2026-01-01T10:00:00Z", kind: "correlations" },
+      aliases: ["A"],
+      global_matrix: [[1]],
+      per_segment: [],
+    };
+    const trendPayload = {
+      run: { id: "r-trend", created_at: "2026-01-01T10:00:00Z", kind: "trends" },
+      aliases: ["A"],
+      segments: [],
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = input.toString();
+      const method = (init?.method ?? "GET").toUpperCase();
+
+      if (url.endsWith("/projects") && method === "GET") {
+        return jsonResponse([project]);
+      }
+      if (url.endsWith("/projects/p1") && method === "GET") {
+        return jsonResponse(projectDetails);
+      }
+      if (url.endsWith("/projects/p1") && method === "PATCH") {
+        return jsonResponse(project);
+      }
+      if (url.endsWith("/projects/p1/pipeline/preview") && method === "POST") {
+        return jsonResponse(previewPayload);
+      }
+      if (url.endsWith("/projects/p1/analysis/segment") && method === "POST") {
+        return jsonResponse(segmentPayload);
+      }
+      if (url.endsWith("/projects/p1/analysis/correlations") && method === "POST") {
+        return jsonResponse(correlationPayload);
+      }
+      if (url.endsWith("/projects/p1/analysis/trends") && method === "POST") {
+        return jsonResponse(trendPayload);
+      }
+      if (url.endsWith("/projects/p1/export/report-pdf") && method === "POST") {
+        return jsonResponse({
+          run: { id: "r-pdf", created_at: "2026-01-01T10:00:00Z", kind: "report_pdf" },
+          filename: "report_1.pdf",
+          download_url: "/projects/p1/exports/report_1.pdf",
+        });
+      }
+
+      return jsonResponse({});
+    });
+
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Otwórz" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Analiza" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Zastosuj ustawienia" }));
+
+    expect(await screen.findByRole("button", { name: "Generuj raport PDF" })).toBeTruthy();
   });
 });

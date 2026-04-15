@@ -142,3 +142,10 @@ export function exportSegments(projectId, payload) {
         body: JSON.stringify(payload)
     });
 }
+export function exportReportPdf(projectId, payload) {
+    return request(`/projects/${projectId}/export/report-pdf`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify(payload)
+    });
+}

@@ -194,6 +194,36 @@ export type ExportResponse = {
   download_url: string;
 };
 
+export type ReportChartImage = {
+  title: string;
+  data_url: string;
+};
+
+export type ReportPdfRequest = {
+  config: PipelineConfig;
+  dataset_aliases: string[];
+  segment_numbers?: number[];
+  project_name: string;
+  project_description: string | null;
+  ui_language: string;
+  generated_at: string;
+  preview: PreviewResponse | null;
+  segments: SegmentResponse | null;
+  correlations: CorrelationResponse | null;
+  trends: TrendResponse | null;
+  chart_images: ReportChartImage[];
+};
+
+export type ReportPdfResponse = {
+  run: {
+    id: string;
+    created_at: string;
+    kind: string;
+  };
+  filename: string;
+  download_url: string;
+};
+
 const jsonHeaders = {
   "Content-Type": "application/json"
 };
@@ -365,6 +395,14 @@ export function exportSegments(projectId: string, payload: {
   segment_numbers: number[];
 }) {
   return request<ExportResponse>(`/projects/${projectId}/export/segments-csv`, {
+    method: "POST",
+    headers: jsonHeaders,
+    body: JSON.stringify(payload)
+  });
+}
+
+export function exportReportPdf(projectId: string, payload: ReportPdfRequest) {
+  return request<ReportPdfResponse>(`/projects/${projectId}/export/report-pdf`, {
     method: "POST",
     headers: jsonHeaders,
     body: JSON.stringify(payload)

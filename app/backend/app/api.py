@@ -28,6 +28,7 @@ from .pipeline import (
     serialize_preview,
     serialize_signal_diagnostics,
 )
+from .reporting import render_report_pdf
 from .schemas import (
     AnalysisRunOut,
     CorrelationRequest,
@@ -41,6 +42,8 @@ from .schemas import (
     ProjectDetails,
     ProjectOut,
     ProjectUpdate,
+    ReportPdfRequest,
+    ReportPdfResponse,
     SaveVersionRequest,
     SegmentRequest,
     TrendRequest,
@@ -65,6 +68,7 @@ STAGE_ARTIFACT_VERSIONS: dict[str, int] = {
     "correlations": 3,
     "trends": 3,
     "export_segments_csv": 3,
+    "report_pdf": 1,
 }
 PREVIEW_CONFIG_KEYS: tuple[str, ...] = (
     "median_kernel",
@@ -820,6 +824,74 @@ def export_segments(project_id: str, payload: ExportSegmentsRequest, db: Session
     )
 
 
+@router.post("/projects/{project_id}/export/report-pdf", response_model=ReportPdfResponse)
+def export_report_pdf(project_id: str, payload: ReportPdfRequest, db: Session = Depends(get_db)) -> ReportPdfResponse:
+    project = _get_project(db, project_id)
+    datasets = _resolve_datasets(db, project.id, payload.dataset_aliases)
+    config = _resolve_config(project, payload.config)
+    config_changed = _set_project_pipeline_config(project, config)
+    artifact_params = _stage_artifact_params("report_pdf", config, datasets)
+    normalized_segment_numbers = sorted({int(number) for number in payload.segment_numbers}) if payload.segment_numbers else None
+
+    layout = ensure_project_layout(project.id)
+    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"report_{timestamp}.pdf"
+    export_path = layout["exports"] / filename
+
+    csv_rows: list[dict[str, Any]] = []
+    try:
+        pipeline_result = run_pipeline(_dataset_paths(datasets), config)
+        csv_rows = build_segment_export_rows(
+            pipeline_result,
+            project_id=project.id,
+            dataset_aliases=payload.dataset_aliases,
+            segment_numbers=normalized_segment_numbers,
+        )
+    except PipelineError:
+        csv_rows = []
+
+    try:
+        render_report_pdf(
+            export_path,
+            {
+                "project_name": payload.project_name,
+                "project_description": payload.project_description,
+                "ui_language": payload.ui_language,
+                "generated_at": payload.generated_at.isoformat(),
+                "config": config.model_dump(),
+                "dataset_aliases": payload.dataset_aliases,
+                "segment_numbers": normalized_segment_numbers,
+                "preview": payload.preview,
+                "segments": payload.segments,
+                "correlations": payload.correlations,
+                "trends": payload.trends,
+                "chart_images": [chart.model_dump() for chart in payload.chart_images],
+                "csv_rows": csv_rows,
+            },
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+
+    run = _create_run(
+        db,
+        project.id,
+        kind="report_pdf",
+        params=artifact_params,
+        result_summary={"chart_count": len(payload.chart_images)},
+        artifact_path=relative_to_storage(export_path),
+    )
+    if config_changed:
+        db.add(project)
+    db.commit()
+    db.refresh(run)
+
+    return ReportPdfResponse(
+        run=AnalysisRunOut.model_validate(run),
+        filename=filename,
+        download_url=f"/projects/{project.id}/exports/{filename}",
+    )
+
+
 @router.get("/projects/{project_id}/exports/{filename}")
 def download_export(project_id: str, filename: str, db: Session = Depends(get_db)) -> FileResponse:
     _ = _get_project(db, project_id)
@@ -828,4 +900,9 @@ def download_export(project_id: str, filename: str, db: Session = Depends(get_db
     if layout["exports"] not in target.parents or not target.exists():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Export file not found")
 
-    return FileResponse(path=target, filename=filename, media_type="text/csv")
+    if target.suffix.lower() == ".pdf":
+        media_type = "application/pdf"
+    else:
+        media_type = "text/csv"
+
+    return FileResponse(path=target, filename=filename, media_type=media_type)

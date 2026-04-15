@@ -124,3 +124,27 @@ class ExportResponse(BaseModel):
     row_count: int
     filename: str
     download_url: str
+
+
+class ReportChartImage(BaseModel):
+    title: str
+    data_url: str
+
+
+class ReportPdfRequest(PipelineRequest):
+    project_name: str
+    project_description: str | None = None
+    ui_language: str | None = None
+    generated_at: datetime
+    segment_numbers: list[int] | None = None
+    preview: dict[str, Any] | None = None
+    segments: dict[str, Any] | None = None
+    correlations: dict[str, Any] | None = None
+    trends: dict[str, Any] | None = None
+    chart_images: list[ReportChartImage] = Field(default_factory=list)
+
+
+class ReportPdfResponse(BaseModel):
+    run: AnalysisRunOut
+    filename: str
+    download_url: str

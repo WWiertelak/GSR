@@ -11,6 +11,8 @@ import {
   PreviewResponse,
   Project,
   ProjectDetails,
+  ReportChartImage,
+  ReportPdfResponse,
   SegmentResponse,
   TrendResponse,
   analyzeCorrelations,
@@ -21,6 +23,7 @@ import {
   deleteProject,
   defaultPipelineConfig,
   exportSegments,
+  exportReportPdf,
   getProject,
   listProjects,
   patchDataset,
@@ -103,6 +106,7 @@ const LABELS = {
     runCorrelations: "Policz korelacje",
     runTrends: "Policz trendy",
     runExport: "Eksportuj CSV segmentów",
+    runPdfReport: "Generuj raport PDF",
     applyScaling: "Zastosuj skalowanie",
     undoScaling: "Cofnij skalowanie",
     scalingStepHint: "Po włączeniu skalowania segmentacja działa na skali względnej (0..1).",
@@ -194,6 +198,7 @@ const LABELS = {
     signalBicK: "BIC",
     runFullAnalysis: "Automatyczna analiza",
     download: "Pobierz CSV",
+    downloadPdf: "Pobierz PDF",
     cleanStepHint: "Filtr medianowy (medfilt) działa jako okno przesuwne: dla każdej próbki zastępuje wartość medianą z okna o podanej szerokości. Skutecznie usuwa szpilki i impulsy zakłóceniowe, zachowując ogólny kształt sygnału.",
     cleaningSummaryTitle: "Podsumowanie odrzuceń",
     cleaningSummaryHint:
@@ -261,6 +266,7 @@ const LABELS = {
     runCorrelations: "Compute correlations",
     runTrends: "Compute trends",
     runExport: "Export segment CSV",
+    runPdfReport: "Generate PDF report",
     applyScaling: "Apply scaling",
     undoScaling: "Undo scaling",
     scalingStepHint: "When scaling is enabled, segmentation runs on relative scale (0..1).",
@@ -352,6 +358,7 @@ const LABELS = {
     signalBicK: "BIC",
     runFullAnalysis: "Automatic analysis",
     download: "Download CSV",
+    downloadPdf: "Download PDF",
     cleanStepHint: "The median filter (medfilt) works as a sliding window: for each sample, it replaces the value with the median of the surrounding window. Effectively removes spikes and impulse noise while preserving the overall signal shape.",
     cleaningSummaryTitle: "Cleaning summary",
     cleaningSummaryHint:
@@ -544,6 +551,7 @@ export default function App() {
   const [correlations, setCorrelations] = useState<CorrelationResponse | null>(null);
   const [trends, setTrends] = useState<TrendResponse | null>(null);
   const [exportData, setExportData] = useState<ExportResponse | null>(null);
+  const [reportData, setReportData] = useState<ReportPdfResponse | null>(null);
   const [selectedSegmentNumbers, setSelectedSegmentNumbers] = useState<number[]>([]);
 
   const [wizardStep, setWizardStep] = useState(0);
@@ -582,6 +590,7 @@ export default function App() {
     setCorrelations(null);
     setTrends(null);
     setExportData(null);
+    setReportData(null);
     setSelectedSegmentNumbers([]);
     setLastSegmentSignature(null);
   };
@@ -814,6 +823,7 @@ export default function App() {
     setCorrelations(null);
     setTrends(null);
     setExportData(null);
+    setReportData(null);
     setSelectedSegmentNumbers([]);
     setLastSegmentSignature(null);
   }, [activeProject?.id, analysisSignature]);
@@ -984,6 +994,7 @@ export default function App() {
         setCorrelations(null);
         setTrends(null);
         setExportData(null);
+        setReportData(null);
         setBusyPhase(t.busyFinishing, 3, totalSteps);
         return;
       }
@@ -1107,6 +1118,119 @@ export default function App() {
         segment_numbers: selectedSegmentNumbers
       });
       setExportData(payload);
+      setBusyPhase(t.busyFinishing, 3);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusyProgress(null);
+      setBusyLabel(null);
+    }
+  };
+
+  const collectChartImages = (stagePrefix?: string): ReportChartImage[] => {
+    const sanitizeChartTitle = (rawTitle: string | undefined, fallback: string) => {
+      if (!rawTitle) {
+        return fallback;
+      }
+      const cleaned = rawTitle
+        .replace(/\s+/g, " ")
+        .replace(/Policz korelacje/gi, "")
+        .replace(/Policz trendy/gi, "")
+        .replace(/Macierz korelacji Spearmana[\s\S]*/gi, "")
+        .replace(/Mapa cieplna nachylenia regresji liniowej[\s\S]*/gi, "")
+        .trim();
+      return cleaned.length > 0 ? cleaned : fallback;
+    };
+
+    const uniqueImages: ReportChartImage[] = [];
+    const seen = new Set<string>();
+    const canvases = Array.from(document.querySelectorAll<HTMLCanvasElement>(".plot-card canvas, .card canvas"));
+    canvases.forEach((canvas, index) => {
+      const dataUrl = canvas.toDataURL("image/png");
+      if (!dataUrl || seen.has(dataUrl)) {
+        return;
+      }
+      const heading = canvas
+        .closest(".plot-card, .card")
+        ?.querySelector<HTMLElement>(".section-heading-main, h2, h3, h4, .plot-title")
+        ?.textContent?.trim();
+      const baseTitle = sanitizeChartTitle(heading, `Chart ${index + 1}`);
+      uniqueImages.push({
+        title: stagePrefix ? `${stagePrefix} - ${baseTitle}` : baseTitle,
+        data_url: dataUrl
+      });
+      seen.add(dataUrl);
+    });
+    return uniqueImages;
+  };
+
+
+
+  const waitForChartsToRender = async (ms = 300) => {
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+    await new Promise<void>((resolve) => window.setTimeout(() => resolve(), ms));
+  };
+
+  const collectChartsAcrossProjectTabs = async (): Promise<ReportChartImage[]> => {
+    const originalStep = wizardStep;
+    const originalCollapsed = collapsedAnalysisSections;
+    const all: ReportChartImage[] = [];
+    const seen = new Set<string>();
+    const stepMeta: Array<{ index: number; prefix: string }> = [
+      { index: 0, prefix: "01 Import" },
+      { index: 1, prefix: language === "pl" ? "02 Czyszczenie" : "02 Cleaning" },
+      { index: 2, prefix: language === "pl" ? "03 Skalowanie" : "03 Scaling" },
+      { index: 3, prefix: language === "pl" ? "04 Analiza" : "04 Analysis" }
+    ];
+
+    for (const step of stepMeta) {
+      if (step.index === 3) {
+        // Expand all analysis sections first, then wait, then navigate
+        setCollapsedAnalysisSections({});
+        await waitForChartsToRender(150);
+      }
+      setWizardStep(step.index);
+      await waitForChartsToRender(step.index === 3 ? 500 : 300);
+      const charts = collectChartImages(step.prefix);
+      charts.forEach((chart) => {
+        if (seen.has(chart.data_url)) {
+          return;
+        }
+        seen.add(chart.data_url);
+        all.push(chart);
+      });
+    }
+    setWizardStep(originalStep);
+    setCollapsedAnalysisSections(originalCollapsed);
+    return all;
+  };
+
+  const runExportPdf = async () => {
+    if (!activeProject || filteredAliases.length === 0 || !scalingEnabled || hasPendingConfigChanges) {
+      return;
+    }
+    setError(null);
+    setBusyLabel(t.runPdfReport);
+    setBusyPhase(t.busyPreparing, 1);
+    try {
+      setBusyPhase(t.busyComputing, 2);
+      const chartImages = await collectChartsAcrossProjectTabs();
+      const payload = await exportReportPdf(activeProject.id, {
+        config,
+        dataset_aliases: filteredAliases,
+        segment_numbers: selectedSegmentNumbers,
+        project_name: activeProject.name,
+        project_description: activeProject.description,
+        ui_language: language,
+        generated_at: new Date().toISOString(),
+        preview,
+        segments,
+        correlations,
+        trends,
+        chart_images: chartImages
+      });
+      setReportData(payload);
       setBusyPhase(t.busyFinishing, 3);
     } catch (err) {
       setError((err as Error).message);
@@ -2986,6 +3110,9 @@ export default function App() {
                         >
                           {t.runExport}
                         </button>
+                        <button onClick={runExportPdf} disabled={analysisActionsDisabled || hasPendingConfigChanges}>
+                          {t.runPdfReport}
+                        </button>
                         <InfoTip content={t.exportHint} label={t.infoAriaLabel} />
                       </div>
                       <button type="button" className="analysis-section-toggle" onClick={() => toggleAnalysisSection("export")}>
@@ -3023,6 +3150,11 @@ export default function App() {
                         {exportData && (
                           <a className="download-link" href={`${API_BASE}${exportData.download_url}`} target="_blank" rel="noreferrer">
                             {t.download}: {exportData.filename} ({exportData.row_count})
+                          </a>
+                        )}
+                        {reportData && (
+                          <a className="download-link" href={`${API_BASE}${reportData.download_url}`} target="_blank" rel="noreferrer">
+                            {t.downloadPdf}: {reportData.filename}
                           </a>
                         )}
                       </>
