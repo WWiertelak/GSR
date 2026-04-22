@@ -2,8 +2,19 @@ export const API_BASE = import.meta.env.VITE_API_URL ?? "http://localhost:8000";
 const jsonHeaders = {
     "Content-Type": "application/json"
 };
+const noCacheHeaders = {
+    "Cache-Control": "no-cache, no-store, must-revalidate",
+    Pragma: "no-cache"
+};
 async function request(path, init) {
-    const response = await fetch(`${API_BASE}${path}`, init);
+    const response = await fetch(`${API_BASE}${path}`, {
+        ...init,
+        cache: "no-store",
+        headers: {
+            ...noCacheHeaders,
+            ...(init?.headers ?? {})
+        }
+    });
     if (!response.ok) {
         let detail = response.statusText;
         try {
@@ -24,11 +35,11 @@ async function request(path, init) {
 export function defaultPipelineConfig() {
     return {
         median_kernel: 0,
-        scaling_enabled: false,
+        scaling_enabled: true,
         scaling_method: "minmax",
-        segment_width: 5,
-        segment_pen: 0.5,
-        downsample_factor: 1,
+        segment_width: 30,
+        cluster_tolerance_seconds: 15.0,
+        downsample_factor: 100,
         time_range_from: null,
         time_range_to: null,
         signal_colors: {}
@@ -74,7 +85,9 @@ export async function uploadDatasets(projectId, files, aliases) {
     formData.append("aliases", JSON.stringify(aliases));
     const response = await fetch(`${API_BASE}/projects/${projectId}/datasets/upload`, {
         method: "POST",
-        body: formData
+        body: formData,
+        cache: "no-store",
+        headers: noCacheHeaders
     });
     if (!response.ok) {
         const errorBody = await response.json().catch(() => ({}));
@@ -124,6 +137,13 @@ export function analyzeTrends(projectId, payload) {
 }
 export function exportSegments(projectId, payload) {
     return request(`/projects/${projectId}/export/segments-csv`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify(payload)
+    });
+}
+export function exportReportPdf(projectId, payload) {
+    return request(`/projects/${projectId}/export/report-pdf`, {
         method: "POST",
         headers: jsonHeaders,
         body: JSON.stringify(payload)

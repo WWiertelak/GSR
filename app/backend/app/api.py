@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -21,9 +23,12 @@ from .pipeline import (
     compute_correlations,
     compute_trends,
     run_pipeline,
+    serialize_consensus_chart,
     serialize_decimated_traces,
     serialize_preview,
+    serialize_signal_diagnostics,
 )
+from .reporting import render_report_pdf
 from .schemas import (
     AnalysisRunOut,
     CorrelationRequest,
@@ -37,14 +42,54 @@ from .schemas import (
     ProjectDetails,
     ProjectOut,
     ProjectUpdate,
+    ReportPdfRequest,
+    ReportPdfResponse,
     SaveVersionRequest,
     SegmentRequest,
     TrendRequest,
 )
-from .storage import absolute_from_storage, delete_project_layout, ensure_project_layout, relative_to_storage, save_upload
+from .storage import (
+    absolute_from_storage,
+    delete_project_layout,
+    ensure_project_layout,
+    relative_to_storage,
+    remove_storage_file,
+    save_upload,
+)
 
 router = APIRouter()
-SEGMENT_CACHE_VERSION = 1
+logger = logging.getLogger(__name__)
+PIPELINE_SIGNATURE_VERSION = 3
+PIPELINE_ALGO_VERSION = "pipeline_stage_artifact_v2"
+PIPELINE_ARTIFACT_CACHE_ENABLED = True
+STAGE_ARTIFACT_VERSIONS: dict[str, int] = {
+    "preview": 2,
+    "segment": 11,
+    "correlations": 3,
+    "trends": 3,
+    "export_segments_csv": 3,
+    "report_pdf": 1,
+}
+PREVIEW_CONFIG_KEYS: tuple[str, ...] = (
+    "median_kernel",
+    "scaling_enabled",
+    "scaling_method",
+    "clean_filter_physiological_range",
+    "clean_filter_zscore",
+    "clean_filter_jump",
+    "clean_filter_iqr",
+    "clean_filter_butterworth",
+    "downsample_interval_seconds",
+    "downsample_factor",
+    "time_range_from",
+    "time_range_to",
+)
+SEGMENT_CONFIG_KEYS: tuple[str, ...] = (
+    "segment_width",
+    "segment_k_override",
+    "segment_k_overrides",
+    "cluster_tolerance_seconds",
+)
 
 
 def _default_pipeline_config() -> dict[str, Any]:
@@ -91,65 +136,152 @@ def _require_scaling_enabled(config: PipelineConfig) -> None:
         )
 
 
-def _analysis_config_signature(config: PipelineConfig) -> dict[str, Any]:
-    return {
-        "median_kernel": config.median_kernel,
-        "scaling_enabled": config.scaling_enabled,
-        "scaling_method": config.scaling_method,
-        "segment_width": config.segment_width,
-        "segment_pen": config.segment_pen,
-        "downsample_factor": config.downsample_factor,
-        "time_range_from": config.time_range_from,
-        "time_range_to": config.time_range_to,
-    }
+def _set_project_pipeline_config(project: Project, config: PipelineConfig) -> bool:
+    payload = config.model_dump()
+    if project.pipeline_config == payload:
+        return False
+    project.pipeline_config = payload
+    return True
 
 
-def _segment_cache_params(config: PipelineConfig, datasets: list[Dataset]) -> dict[str, Any]:
-    return {
-        "cache_version": SEGMENT_CACHE_VERSION,
-        "config": _analysis_config_signature(config),
-        "aliases": [dataset.alias for dataset in datasets],
-        "dataset_ids": [dataset.id for dataset in datasets],
-    }
-
-
-def _load_segment_artifact(run: AnalysisRun) -> dict[str, Any] | None:
-    if not run.artifact_path:
+def _hash_file(path: Path) -> str | None:
+    try:
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
         return None
 
-    artifact_path = absolute_from_storage(run.artifact_path)
+
+def _analysis_config_signature(config: PipelineConfig, stage: str) -> dict[str, Any]:
+    config_payload = config.model_dump()
+    if stage == "preview":
+        keys = PREVIEW_CONFIG_KEYS
+    else:
+        keys = (*PREVIEW_CONFIG_KEYS, *SEGMENT_CONFIG_KEYS)
+    return {key: config_payload[key] for key in keys}
+
+
+def _dataset_file_signature(datasets: list[Dataset]) -> list[dict[str, Any]]:
+    signatures: list[dict[str, Any]] = []
+    for dataset in datasets:
+        dataset_path = absolute_from_storage(dataset.stored_path)
+        file_size: int | None = None
+        file_mtime_ns: int | None = None
+        file_hash: str | None = None
+        try:
+            stat = dataset_path.stat()
+            file_size = int(stat.st_size)
+            file_mtime_ns = int(stat.st_mtime_ns)
+            file_hash = _hash_file(dataset_path)
+        except OSError:
+            pass
+
+        signatures.append(
+            {
+                "id": dataset.id,
+                "alias": dataset.alias,
+                "stored_path": dataset.stored_path,
+                "file_size": file_size,
+                "file_mtime_ns": file_mtime_ns,
+                "file_sha256": file_hash,
+            }
+        )
+    return signatures
+
+
+def _stage_artifact_params(
+    stage: str,
+    config: PipelineConfig,
+    datasets: list[Dataset],
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    params: dict[str, Any] = {
+        "signature_version": PIPELINE_SIGNATURE_VERSION,
+        "artifact_version": STAGE_ARTIFACT_VERSIONS.get(stage, 1),
+        "algo_version": PIPELINE_ALGO_VERSION,
+        "stage": stage,
+        "config": _analysis_config_signature(config, stage),
+        "datasets": _dataset_file_signature(datasets),
+    }
+    if extra:
+        params["extra"] = extra
+    signature_raw = json.dumps(params, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    params["signature_hash"] = hashlib.sha256(signature_raw.encode("utf-8")).hexdigest()
+    return params
+
+
+def _load_json_artifact(relative_path: str | None) -> dict[str, Any] | None:
+    if not relative_path:
+        return None
+    artifact_path = absolute_from_storage(relative_path)
     if not artifact_path.exists():
         return None
-
     try:
         return json.loads(artifact_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
 
 
-def _find_cached_segment_run(db: Session, project_id: str, cache_params: dict[str, Any]) -> tuple[AnalysisRun, dict[str, Any]] | None:
+def _store_json_artifact(project_id: str, stage: str, run_id: str, payload: dict[str, Any]) -> str:
+    layout = ensure_project_layout(project_id)
+    artifact_path = layout["artifacts"] / f"{stage}_{run_id}.json"
+    artifact_path.write_text(json.dumps(payload), encoding="utf-8")
+    return relative_to_storage(artifact_path)
+
+
+def _find_saved_json_run(
+    db: Session,
+    project_id: str,
+    *,
+    kind: str,
+    artifact_params: dict[str, Any],
+) -> tuple[AnalysisRun, dict[str, Any]] | None:
+    if not PIPELINE_ARTIFACT_CACHE_ENABLED:
+        return None
+
     runs = db.scalars(
         select(AnalysisRun)
-        .where(AnalysisRun.project_id == project_id, AnalysisRun.kind == "segment")
+        .where(AnalysisRun.project_id == project_id, AnalysisRun.kind == kind)
         .order_by(AnalysisRun.created_at.desc())
     ).all()
 
     for run in runs:
-        if run.params != cache_params:
+        if run.params != artifact_params:
             continue
-        artifact_payload = _load_segment_artifact(run)
-        if artifact_payload is None:
+        payload = _load_json_artifact(run.artifact_path)
+        if payload is None:
             continue
-        return run, artifact_payload
+        return run, payload
 
     return None
 
 
-def _store_segment_artifact(project_id: str, run_id: str, payload: dict[str, Any]) -> str:
-    layout = ensure_project_layout(project_id)
-    artifact_path = layout["artifacts"] / f"segment_{run_id}.json"
-    artifact_path.write_text(json.dumps(payload), encoding="utf-8")
-    return relative_to_storage(artifact_path)
+def _find_saved_file_run(
+    db: Session,
+    project_id: str,
+    *,
+    kind: str,
+    artifact_params: dict[str, Any],
+) -> AnalysisRun | None:
+    if not PIPELINE_ARTIFACT_CACHE_ENABLED:
+        return None
+
+    runs = db.scalars(
+        select(AnalysisRun)
+        .where(AnalysisRun.project_id == project_id, AnalysisRun.kind == kind)
+        .order_by(AnalysisRun.created_at.desc())
+    ).all()
+    for run in runs:
+        if run.params != artifact_params:
+            continue
+        if not run.artifact_path:
+            continue
+        if absolute_from_storage(run.artifact_path).exists():
+            return run
+    return None
 
 
 def _get_dataset(db: Session, project_id: str, dataset_id: str) -> Dataset:
@@ -300,6 +432,15 @@ def upload_datasets(
             try:
                 _, metadata = load_esense_csv(saved_path)
             except ParseError as exc:
+                logger.warning(
+                    "Dataset upload parse failed: project_id=%s alias=%s filename=%s content_type=%s stored_path=%s error=%s",
+                    project.id,
+                    alias,
+                    upload.filename,
+                    upload.content_type,
+                    saved_path,
+                    exc,
+                )
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
             dataset = Dataset(
@@ -322,6 +463,7 @@ def upload_datasets(
             path.unlink(missing_ok=True)
         raise
     except IntegrityError as exc:
+        logger.exception("Dataset upload DB integrity error for project_id=%s", project.id)
         db.rollback()
         for path in saved_paths:
             path.unlink(missing_ok=True)
@@ -375,7 +517,6 @@ def delete_dataset(project_id: str, dataset_id: str, db: Session = Depends(get_d
     project = _get_project(db, project_id)
     dataset = _get_dataset(db, project_id, dataset_id)
     dataset_alias = dataset.alias
-    dataset_path = absolute_from_storage(dataset.stored_path)
 
     config = _resolve_config(project, None).model_dump()
     signal_colors = dict(config.get("signal_colors", {}))
@@ -387,7 +528,7 @@ def delete_dataset(project_id: str, dataset_id: str, db: Session = Depends(get_d
     db.add(project)
     db.commit()
 
-    dataset_path.unlink(missing_ok=True)
+    remove_storage_file(dataset.stored_path)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -396,20 +537,50 @@ def pipeline_preview(project_id: str, payload: PipelineRequest, db: Session = De
     project = _get_project(db, project_id)
     datasets = _resolve_datasets(db, project.id, payload.dataset_aliases)
     config = _resolve_config(project, payload.config)
+    config_changed = _set_project_pipeline_config(project, config)
+    artifact_params = _stage_artifact_params("preview", config, datasets)
+
+    saved = _find_saved_json_run(db, project.id, kind="preview", artifact_params=artifact_params)
+    if saved is not None:
+        _, saved_payload = saved
+        if config_changed:
+            db.add(project)
+            db.commit()
+        return {
+            "project_id": project.id,
+            "config": config.model_dump(),
+            **saved_payload,
+        }
 
     try:
         result = run_pipeline(_dataset_paths(datasets), config)
     except PipelineError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    project.pipeline_config = config.model_dump()
-    db.add(project)
+    preview_payload = serialize_preview(result)
+    run = _create_run(
+        db,
+        project.id,
+        kind="preview",
+        params=artifact_params,
+        result_summary={
+            "dataset_count": len(result.aliases),
+            "range": preview_payload.get("range", {}),
+        },
+    )
+    if PIPELINE_ARTIFACT_CACHE_ENABLED:
+        run.artifact_path = _store_json_artifact(project.id, "preview", run.id, preview_payload)
+    db.add(run)
+
+    if config_changed:
+        db.add(project)
     db.commit()
+    db.refresh(run)
 
     return {
         "project_id": project.id,
         "config": config.model_dump(),
-        **serialize_preview(result),
+        **preview_payload,
     }
 
 
@@ -418,15 +589,19 @@ def segment_analysis(project_id: str, payload: SegmentRequest, db: Session = Dep
     project = _get_project(db, project_id)
     datasets = _resolve_datasets(db, project.id, payload.dataset_aliases)
     config = _resolve_config(project, payload.config)
+    config_changed = _set_project_pipeline_config(project, config)
     _require_scaling_enabled(config)
-    cache_params = _segment_cache_params(config, datasets)
+    artifact_params = _stage_artifact_params("segment", config, datasets)
 
-    cached = _find_cached_segment_run(db, project.id, cache_params)
-    if cached is not None:
-        cached_run, cached_payload = cached
+    saved = _find_saved_json_run(db, project.id, kind="segment", artifact_params=artifact_params)
+    if saved is not None:
+        saved_run, saved_payload = saved
+        if config_changed:
+            db.add(project)
+            db.commit()
         return {
-            "run": AnalysisRunOut.model_validate(cached_run).model_dump(),
-            **cached_payload,
+            "run": AnalysisRunOut.model_validate(saved_run).model_dump(),
+            **saved_payload,
         }
 
     try:
@@ -439,20 +614,23 @@ def segment_analysis(project_id: str, payload: SegmentRequest, db: Session = Dep
         "segments": result.segments,
         "breakpoints": result.breakpoints,
         "traces": serialize_decimated_traces(result),
+        "signal_diagnostics": serialize_signal_diagnostics(result),
+        "consensus_chart": serialize_consensus_chart(result),
     }
 
     run = _create_run(
         db,
         project.id,
         kind="segment",
-        params=cache_params,
+        params=artifact_params,
         result_summary={
             "segment_count": len(result.segments),
             "breakpoints": result.breakpoints,
             "used_downsample_factor": result.used_downsample_factor,
         },
     )
-    run.artifact_path = _store_segment_artifact(project.id, run.id, response_payload)
+    if PIPELINE_ARTIFACT_CACHE_ENABLED:
+        run.artifact_path = _store_json_artifact(project.id, "segment", run.id, response_payload)
     db.add(run)
 
     for segment in result.segments:
@@ -470,6 +648,8 @@ def segment_analysis(project_id: str, payload: SegmentRequest, db: Session = Dep
             )
         )
 
+    if config_changed:
+        db.add(project)
     db.commit()
     db.refresh(run)
 
@@ -484,7 +664,20 @@ def correlations(project_id: str, payload: CorrelationRequest, db: Session = Dep
     project = _get_project(db, project_id)
     datasets = _resolve_datasets(db, project.id, payload.dataset_aliases)
     config = _resolve_config(project, payload.config)
+    config_changed = _set_project_pipeline_config(project, config)
     _require_scaling_enabled(config)
+    artifact_params = _stage_artifact_params("correlations", config, datasets)
+
+    saved = _find_saved_json_run(db, project.id, kind="correlations", artifact_params=artifact_params)
+    if saved is not None:
+        saved_run, saved_payload = saved
+        if config_changed:
+            db.add(project)
+            db.commit()
+        return {
+            "run": AnalysisRunOut.model_validate(saved_run).model_dump(),
+            **saved_payload,
+        }
 
     try:
         result = run_pipeline(_dataset_paths(datasets), config)
@@ -496,9 +689,14 @@ def correlations(project_id: str, payload: CorrelationRequest, db: Session = Dep
         db,
         project.id,
         kind="correlations",
-        params={"config": config.model_dump(), "aliases": corr_payload["aliases"]},
+        params=artifact_params,
         result_summary={"segment_count": len(corr_payload["per_segment"])},
     )
+    if PIPELINE_ARTIFACT_CACHE_ENABLED:
+        run.artifact_path = _store_json_artifact(project.id, "correlations", run.id, corr_payload)
+    db.add(run)
+    if config_changed:
+        db.add(project)
     db.commit()
     db.refresh(run)
 
@@ -513,7 +711,20 @@ def trends(project_id: str, payload: TrendRequest, db: Session = Depends(get_db)
     project = _get_project(db, project_id)
     datasets = _resolve_datasets(db, project.id, payload.dataset_aliases)
     config = _resolve_config(project, payload.config)
+    config_changed = _set_project_pipeline_config(project, config)
     _require_scaling_enabled(config)
+    artifact_params = _stage_artifact_params("trends", config, datasets)
+
+    saved = _find_saved_json_run(db, project.id, kind="trends", artifact_params=artifact_params)
+    if saved is not None:
+        saved_run, saved_payload = saved
+        if config_changed:
+            db.add(project)
+            db.commit()
+        return {
+            "run": AnalysisRunOut.model_validate(saved_run).model_dump(),
+            **saved_payload,
+        }
 
     try:
         result = run_pipeline(_dataset_paths(datasets), config)
@@ -525,9 +736,14 @@ def trends(project_id: str, payload: TrendRequest, db: Session = Depends(get_db)
         db,
         project.id,
         kind="trends",
-        params={"config": config.model_dump(), "aliases": trend_payload["aliases"]},
+        params=artifact_params,
         result_summary={"segment_count": len(trend_payload["segments"])},
     )
+    if PIPELINE_ARTIFACT_CACHE_ENABLED:
+        run.artifact_path = _store_json_artifact(project.id, "trends", run.id, trend_payload)
+    db.add(run)
+    if config_changed:
+        db.add(project)
     db.commit()
     db.refresh(run)
 
@@ -542,7 +758,29 @@ def export_segments(project_id: str, payload: ExportSegmentsRequest, db: Session
     project = _get_project(db, project_id)
     datasets = _resolve_datasets(db, project.id, payload.dataset_aliases)
     config = _resolve_config(project, payload.config)
+    config_changed = _set_project_pipeline_config(project, config)
     _require_scaling_enabled(config)
+    normalized_segment_numbers = sorted({int(number) for number in payload.segment_numbers}) if payload.segment_numbers else None
+    artifact_params = _stage_artifact_params(
+        "export_segments_csv",
+        config,
+        datasets,
+        extra={"segment_numbers": normalized_segment_numbers},
+    )
+
+    saved_run = _find_saved_file_run(db, project.id, kind="export_segments_csv", artifact_params=artifact_params)
+    if saved_run is not None and saved_run.artifact_path:
+        if config_changed:
+            db.add(project)
+            db.commit()
+        filename = Path(saved_run.artifact_path).name
+        row_count = int(saved_run.result_summary.get("row_count", 0) or 0)
+        return ExportResponse(
+            run=AnalysisRunOut.model_validate(saved_run),
+            row_count=row_count,
+            filename=filename,
+            download_url=f"/projects/{project.id}/exports/{filename}",
+        )
 
     try:
         result = run_pipeline(_dataset_paths(datasets), config)
@@ -550,7 +788,7 @@ def export_segments(project_id: str, payload: ExportSegmentsRequest, db: Session
             result,
             project_id=project.id,
             dataset_aliases=payload.dataset_aliases,
-            segment_numbers=payload.segment_numbers,
+            segment_numbers=normalized_segment_numbers,
         )
     except PipelineError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -559,7 +797,7 @@ def export_segments(project_id: str, payload: ExportSegmentsRequest, db: Session
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No rows to export for selected segments")
 
     layout = ensure_project_layout(project.id)
-    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
     filename = f"segments_{timestamp}.csv"
     export_path = layout["exports"] / filename
 
@@ -569,20 +807,86 @@ def export_segments(project_id: str, payload: ExportSegmentsRequest, db: Session
         db,
         project.id,
         kind="export_segments_csv",
-        params={
-            "config": config.model_dump(),
-            "aliases": payload.dataset_aliases or result.aliases,
-            "segment_numbers": payload.segment_numbers,
-        },
+        params=artifact_params,
         result_summary={"row_count": len(rows)},
         artifact_path=relative_to_storage(export_path),
     )
+    if config_changed:
+        db.add(project)
     db.commit()
     db.refresh(run)
 
     return ExportResponse(
         run=AnalysisRunOut.model_validate(run),
         row_count=len(rows),
+        filename=filename,
+        download_url=f"/projects/{project.id}/exports/{filename}",
+    )
+
+
+@router.post("/projects/{project_id}/export/report-pdf", response_model=ReportPdfResponse)
+def export_report_pdf(project_id: str, payload: ReportPdfRequest, db: Session = Depends(get_db)) -> ReportPdfResponse:
+    project = _get_project(db, project_id)
+    datasets = _resolve_datasets(db, project.id, payload.dataset_aliases)
+    config = _resolve_config(project, payload.config)
+    config_changed = _set_project_pipeline_config(project, config)
+    artifact_params = _stage_artifact_params("report_pdf", config, datasets)
+    normalized_segment_numbers = sorted({int(number) for number in payload.segment_numbers}) if payload.segment_numbers else None
+
+    layout = ensure_project_layout(project.id)
+    timestamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
+    filename = f"report_{timestamp}.pdf"
+    export_path = layout["exports"] / filename
+
+    csv_rows: list[dict[str, Any]] = []
+    try:
+        pipeline_result = run_pipeline(_dataset_paths(datasets), config)
+        csv_rows = build_segment_export_rows(
+            pipeline_result,
+            project_id=project.id,
+            dataset_aliases=payload.dataset_aliases,
+            segment_numbers=normalized_segment_numbers,
+        )
+    except PipelineError:
+        csv_rows = []
+
+    try:
+        render_report_pdf(
+            export_path,
+            {
+                "project_name": payload.project_name,
+                "project_description": payload.project_description,
+                "ui_language": payload.ui_language,
+                "generated_at": payload.generated_at.isoformat(),
+                "config": config.model_dump(),
+                "dataset_aliases": payload.dataset_aliases,
+                "segment_numbers": normalized_segment_numbers,
+                "preview": payload.preview,
+                "segments": payload.segments,
+                "correlations": payload.correlations,
+                "trends": payload.trends,
+                "chart_images": [chart.model_dump() for chart in payload.chart_images],
+                "csv_rows": csv_rows,
+            },
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from exc
+
+    run = _create_run(
+        db,
+        project.id,
+        kind="report_pdf",
+        params=artifact_params,
+        result_summary={"chart_count": len(payload.chart_images)},
+        artifact_path=relative_to_storage(export_path),
+    )
+    if config_changed:
+        db.add(project)
+    db.commit()
+    db.refresh(run)
+
+    return ReportPdfResponse(
+        run=AnalysisRunOut.model_validate(run),
         filename=filename,
         download_url=f"/projects/{project.id}/exports/{filename}",
     )
@@ -596,4 +900,9 @@ def download_export(project_id: str, filename: str, db: Session = Depends(get_db
     if layout["exports"] not in target.parents or not target.exists():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Export file not found")
 
-    return FileResponse(path=target, filename=filename, media_type="text/csv")
+    if target.suffix.lower() == ".pdf":
+        media_type = "application/pdf"
+    else:
+        media_type = "text/csv"
+
+    return FileResponse(path=target, filename=filename, media_type=media_type)

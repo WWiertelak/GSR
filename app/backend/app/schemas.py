@@ -10,9 +10,17 @@ class PipelineConfig(BaseModel):
     median_kernel: int = 0
     scaling_enabled: bool = False
     scaling_method: Literal["minmax"] = "minmax"
-    segment_width: int = 5
-    segment_pen: float = 0.5
-    downsample_factor: int = 1
+    clean_filter_physiological_range: bool = True
+    clean_filter_zscore: bool = True
+    clean_filter_jump: bool = True
+    clean_filter_iqr: bool = True
+    clean_filter_butterworth: bool = True
+    segment_width: int = 30
+    segment_k_override: int | None = None
+    segment_k_overrides: dict[str, int] = Field(default_factory=dict)
+    cluster_tolerance_seconds: float = 15.0
+    downsample_interval_seconds: int = 1
+    downsample_factor: int = 100
     time_range_from: float | None = None
     time_range_to: float | None = None
     signal_colors: dict[str, str] = Field(default_factory=dict)
@@ -114,5 +122,29 @@ class AnalysisRunOut(BaseModel):
 class ExportResponse(BaseModel):
     run: AnalysisRunOut
     row_count: int
+    filename: str
+    download_url: str
+
+
+class ReportChartImage(BaseModel):
+    title: str
+    data_url: str
+
+
+class ReportPdfRequest(PipelineRequest):
+    project_name: str
+    project_description: str | None = None
+    ui_language: str | None = None
+    generated_at: datetime
+    segment_numbers: list[int] | None = None
+    preview: dict[str, Any] | None = None
+    segments: dict[str, Any] | None = None
+    correlations: dict[str, Any] | None = None
+    trends: dict[str, Any] | None = None
+    chart_images: list[ReportChartImage] = Field(default_factory=list)
+
+
+class ReportPdfResponse(BaseModel):
+    run: AnalysisRunOut
     filename: str
     download_url: str
