@@ -149,7 +149,7 @@ To compare devices, the pipeline computes the **overlap** of all recordings:
 - **Start:** latest first sample across datasets (max of minima).  
 - **End:** earliest last sample across datasets (min of maxima).
 
-If intervals do not overlap, the pipeline errors. Each series is clipped to the shared window; time is converted to **relative minutes** from the first synchronized sample.
+If intervals overlap, each series is clipped to the shared window (strict absolute-time sync). If they do not overlap (e.g. recordings from different sessions), the pipeline falls back to relative-time alignment: each series keeps its full range and time is converted to **relative minutes** from that series' first sample.
 
 ### Stage 3 — Artifact detection and repair
 
@@ -198,7 +198,7 @@ For each point, left and right windows are compared: mean and standard deviation
 
 ### Stage 10 — Per-alias breakpoints (`ruptures`)
 
-Per alias, on the downsampled signal: **`ruptures`** **Window** cost with **RBF**, testing breakpoint counts **k = 1 … 20**. For each *k*, **cost** and **BIC** are computed. The chosen *k* uses an **elbow** on the cost curve or **BIC** minimization; optional manual *k* per alias or globally. Output: breakpoint **indices** in the decimated grid.
+Per alias, on the downsampled signal: **`ruptures`** **Window** cost with **RBF**, testing breakpoint counts **k = 1 … 20**. For each *k*, **cost** and **BIC** are computed. By default, the chosen *k* comes from an **elbow** on the cost curve; optional manual *k* can override it per alias or globally. BIC is retained for diagnostics/reporting. Output: breakpoint **indices** in the decimated grid.
 
 ### Stage 11 — Consensus curve and peaks
 

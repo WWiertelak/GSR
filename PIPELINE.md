@@ -21,7 +21,7 @@ To compare signals from different devices, the pipeline computes a **shared time
 - **Start:** the latest first sample across datasets (max of minima).
 - **End:** the earliest last sample across datasets (min of maxima).
 
-If datasets do not overlap in time, the pipeline fails. After synchronization each series is clipped to the common window; time is expressed as **relative minutes** from the first synchronized sample.
+If datasets overlap in time, each series is clipped to the common window (strict absolute-time sync). If they do not overlap (for example recordings from different sessions), the pipeline falls back to relative-time alignment: each series keeps its full range and time is expressed as **relative minutes** from that series' first sample.
 
 ---
 
@@ -94,7 +94,7 @@ Per alias, the downsampled signal is analyzed with **`ruptures`**, **Window** mo
 - **cost** — total model cost,
 - **BIC** — Bayesian information criterion (penalizes too many segments).
 
-Optimal *k* uses an **elbow** on the cost curve or **BIC** minimization; manual *k* per alias or globally is allowed. Output: breakpoint **indices** in the decimated grid.
+By default, optimal *k* uses an **elbow** on the cost curve; manual *k* per alias or globally is allowed. **BIC** is still computed and exposed for diagnostics/reporting. Output: breakpoint **indices** in the decimated grid.
 
 ---
 
