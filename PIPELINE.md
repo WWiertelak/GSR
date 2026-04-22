@@ -1,176 +1,176 @@
-# Pipeline analizy sygnału GSR — opis techniczny
+# GSR signal analysis pipeline — technical description
 
-## Wprowadzenie
+## Introduction
 
-Pipeline przetwarza dane elektrodermalne (GSR, Galvanic Skin Response) z jednego lub wielu zestawów pomiarowych (do 7 równoległych datasetu) i produkuje segmentację czasową sygnału wraz z diagnostyką. Dane wejściowe to pliki CSV z urządzenia eSense. Całość sterowana jest obiektem konfiguracyjnym `PipelineConfig`, który pozwala dostosować każdy etap.
+The pipeline processes electrodermal (GSR, Galvanic Skin Response) data from one or several recordings (up to **7** parallel datasets) and produces temporal signal segmentation together with diagnostics. Inputs are eSense CSV files. Behavior is controlled by `PipelineConfig`, which tunes each stage.
 
-Implementacja: `app/backend/app/pipeline.py`, funkcja główna `run_pipeline`.
-
----
-
-## Etap 1 — Wczytywanie i parsowanie danych wejściowych
-
-Każdy dataset identyfikowany jest aliasem (nazwą logiczną). Dla każdego aliasu pipeline wczytuje odpowiadający mu plik CSV w formacie eSense. Parser waliduje strukturę pliku i zwraca ramkę danych z kolumnami: czas absolutny (timestamp) i wartość przewodnictwa skóry w mikrosiemensach. Błędy parsowania przerywają przetwarzanie dla całego projektu.
+Implementation: `app/backend/app/pipeline.py`, main entry point `run_pipeline`.
 
 ---
 
-## Etap 2 — Synchronizacja czasowa
+## Stage 1 — Loading and parsing inputs
 
-Aby móc porównywać sygnały z różnych urządzeń, pipeline wyznacza wspólne okno czasowe. Okno definiowane jest jako:
-
-- **początek** — najpóźniejszy spośród wszystkich pierwszych próbek (maksimum z minimów),
-- **koniec** — najwcześniejszy spośród wszystkich ostatnich próbek (minimum z maksimów).
-
-Jeżeli datasety nie nachodzą na siebie w czasie, pipeline zwraca błąd. Po synchronizacji każdy dataset jest przycinany do wspólnego okna, a czas przeliczany jest na czas relatywny wyrażony w minutach od pierwszej zsynchronizowanej próbki.
+Each dataset is identified by an **alias** (logical name). For every alias the pipeline loads the matching eSense CSV. The parser validates file structure and returns a dataframe with an absolute **timestamp** and skin conductance in **microsiemens**. Parse errors abort processing for the whole project.
 
 ---
 
-## Etap 3 — Detekcja i usuwanie artefaktów
+## Stage 2 — Time synchronization
 
-Na każdym datasecie niezależnie wykonywana jest wielokryterialna detekcja artefaktów. Pipeline sprawdza cztery rodzaje anomalii, każdy z nich może być włączony lub wyłączony w konfiguracji:
+To compare signals from different devices, the pipeline computes a **shared time window**:
 
-- **Zakres fizjologiczny** — próbki poniżej 0,5 µS lub powyżej 20,0 µS są uznawane za niemożliwe fizjologicznie.
-- **Z-score** — próbki o odchyleniu od średniej większym niż 3,5 odchylenia standardowego.
-- **Detekcja skoków** — próbki, w których różnica między kolejnymi wartościami przekracza wartość progową wyznaczoną jako średnia różnic plus 3,5-krotność odchylenia standardowego różnic.
-- **Reguła IQR** — próbki poza przedziałem wyznaczonym przez kwartyle Q1 i Q3 z czynnikiem 1,5.
+- **Start:** the latest first sample across datasets (max of minima).
+- **End:** the earliest last sample across datasets (min of maxima).
 
-Próbki oznaczone jako artefakty są zastępowane wartościami NaN, a następnie odtwarzane metodą interpolacji liniowej. Jeżeli interpolacja jest niemożliwa (np. artefakt na początku lub końcu), stosowane jest uzupełnienie propagacją wartości brzegowych (forward/backward fill), a jako ostateczność — mediana sygnału.
+If datasets do not overlap in time, the pipeline fails. After synchronization each series is clipped to the common window; time is expressed as **relative minutes** from the first synchronized sample.
 
 ---
 
-## Etap 4 — Filtracja sygnału
+## Stage 3 — Artifact detection and removal
 
-Po usunięciu artefaktów sygnał może być opcjonalnie poddany dwóm filtracji:
+Each dataset is processed independently with multi-criteria artifact detection. Four anomaly types can be toggled in config:
 
-- **Filtr Butterwortha** — dolnoprzepustowy filtr 4. rzędu z częstotliwością odcięcia 0,05 Hz przy nominalnej częstotliwości próbkowania 5 Hz. Stosowany dwukierunkowo (zero-phase), co eliminuje przesunięcie fazowe. Aktywowany wyłącznie dla sygnałów o dostatecznej długości.
-- **Filtr medianowy** — opcjonalny, z konfigurowalnym rozmiarem okna. Efektywnie usuwa impulsowe zakłócenia.
+- **Physiological range** — samples below **0.5 µS** or above **20.0 µS** are treated as non-physiological.
+- **Z-score** — samples more than **3.5** standard deviations from the mean.
+- **Jump detection** — consecutive differences above mean(|Δ|) plus **3.5σ** of |Δ|.
+- **IQR rule** — samples outside **[Q1 − 1.5·IQR, Q3 + 1.5·IQR]**.
 
----
-
-## Etap 5 — Przycinanie do okna analizy
-
-Użytkownik może zdefiniować dodatkowe okno czasowe (w minutach) nałożone na już zsynchronizowany sygnał. Próbki poza tym oknem są odrzucane. Ten etap nie wlicza się do liczby odrzuconych artefaktów, lecz raportowany jest osobno jako `outside_time_window_points`.
+Flagged samples are set to **NaN**, then **linear interpolation**; if that fails (e.g. at edges), **forward/backward fill**; final fallback is the signal **median**.
 
 ---
 
-## Etap 6 — Skalowanie amplitudy
+## Stage 4 — Signal filtering
 
-Jeśli skalowanie jest włączone, każdy dataset jest niezależnie skalowany metodą Min-Max do zakresu [0, 1]. Operacja ta pozwala porównywać sygnały o różnych bezwzględnych poziomach przewodnictwa, szczególnie istotne przy pracy z wieloma uczestnikami jednocześnie.
+After artifact removal, optional filtering:
 
----
-
-## Etap 7 — Scalanie datasetu wieloosobowego
-
-Wszystkie datasety są łączone w jedną wspólną ramkę danych na podstawie czasu relatywnego. Scalanie odbywa się metodą `merge_asof` — dla każdej próbki z datasetu referencyjnego wyszukiwana jest najbliższa w czasie próbka z każdego kolejnego datasetu. Tolerancja dopasowania jest dynamicznie wyznaczana na podstawie estymowanego kroku czasowego próbkowania każdego datasetu (mediana różnic między kolejnymi próbkami). Próbki bez odpowiednika w granicach tolerancji są odrzucane.
+- **Butterworth** — 4th-order **low-pass**, cutoff **0.05 Hz**, nominal sampling **5 Hz**, applied with **zero-phase** (`filtfilt`). Enabled only for sufficiently long signals.
+- **Median filter** — optional, configurable window; suppresses impulse noise.
 
 ---
 
-## Etap 8 — Downsampling (redukcja próbek)
+## Stage 5 — Analysis time window
 
-Scalona ramka danych jest redukowana w celu zmniejszenia obciążenia obliczeniowego segmentacji. Pipeline obsługuje dwa tryby:
-
-- **Tryb interwałowy** (domyślny) — dane są grupowane w przedziały czasowe o zadanej długości (w sekundach), a wartość sygnału w każdym przedziale jest uśredniana. Zapewnia równomierne rozmieszczenie punktów w czasie.
-- **Tryb czynnikowy** (tryb legacy) — co n-ta próbka jest zatrzymywana. Stosowany tylko gdy konfiguracja nie zawiera parametru interwałowego.
-
-Wynikowy ekwiwalentny czynnik redukcji jest raportowany i używany dalej do przeliczania szerokości okna segmentacji.
+The user may define an extra window (minutes) on the already synchronized signal. Samples outside it are dropped. This is reported separately as `outside_time_window_points`, not merged into artifact counts.
 
 ---
 
-## Etap 9 — Krzywa intensywności zmian (Change Intensity Curve)
+## Stage 6 — Amplitude scaling
 
-Dla każdego datasetu z osobna wyznaczana jest krzywa opisująca, jak bardzo sygnał zmienia swój charakter w okolicach każdego punktu w czasie. Dla każdej próbki porównywane są:
-
-- średnia i odchylenie standardowe w lewym oknie (próbki poprzedzające),
-- średnia i odchylenie standardowe w prawym oknie (próbki następujące).
-
-Intensywność zmiany w danym punkcie to suma bezwzględnej różnicy średnich i połowy bezwzględnej różnicy odchyleń standardowych. Wynikowa krzywa jest normalizowana do 95. percentyla, a następnie wygładzana filtrem Gaussa, którego szerokość zależy od skonfigurowanej szerokości segmentu.
+If enabled, each dataset is **Min–Max scaled to [0, 1]** independently so different absolute conductance levels are comparable—especially for multiple participants.
 
 ---
 
-## Etap 10 — Detekcja punktów granicznych segmentacji (per alias)
+## Stage 7 — Merging multi-subject data
 
-Dla każdego datasetu sygnał po downsamplingu poddawany jest analizie algorytmem `ruptures` w wariancie Window z kosztem RBF (Radial Basis Function). Algorytm testuje kolejne liczby punktów granicznych k od 1 do 20 i dla każdej wartości oblicza:
-
-- **koszt** — całkowita wartość funkcji kosztu modelu,
-- **BIC** — kryterium informacyjne Bayesa, penalizujące nadmierną liczbę segmentów.
-
-Optymalna liczba segmentów jest wybierana metodą łokcia (elbow) na krzywej kosztów lub minimalizacją BIC. Użytkownik może też ręcznie narzucić liczbę punktów granicznych dla dowolnego aliasu lub globalnie. Wynikiem są indeksy punktów granicznych w zdecymowanym sygnale.
+All datasets are merged on **relative time** using **`merge_asof`**: for each reference timestamp, the nearest sample from every other alias is taken within a **tolerance** estimated from each series’ median time step. Samples without a match within tolerance are dropped.
 
 ---
 
-## Etap 11 — Krzywa konsensusu i detekcja szczytów
+## Stage 8 — Downsampling
 
-Krzywa konsensusu powstaje przez wzięcie elementowe maksimum ze wszystkich krzywych intensywności zmian poszczególnych aliasów. Reprezentuje ona momenty, w których przynajmniej jeden z uczestników wykazuje gwałtowną zmianę charakteru sygnału. Krzywa konsensusu jest ponownie wygładzana filtrem Gaussa.
+The merged frame is reduced to lower segmentation cost. Two modes:
 
-Na krzywej konsensusu wykonywana jest detekcja szczytów z uwzględnieniem:
+- **Interval mode (default)** — fixed-width **time buckets** (seconds); values **averaged** per bucket; evenly spaced in time.
+- **Legacy factor mode** — every *n*-th sample kept when only `downsample_factor` is set (no interval in config).
 
-- minimalnej odległości między szczytami (wynikającej z szerokości segmentu),
-- minimalnej wysokości szczytu (60. percentyl krzywej),
-- minimalnej prominencji szczytu (35% wartości 75. percentyla).
-
-Szczyty te nie definiują bezpośrednio granic segmentów, lecz służą jako kontekst diagnostyczny do oceny jakości każdego punktu granicznego.
+An **equivalent downsampling factor** is reported and used for segment-width calculations downstream.
 
 ---
 
-## Etap 12 — Klastrowanie punktów granicznych
+## Stage 9 — Change intensity curve
 
-Punkty graniczne ze wszystkich aliasów są łączone w klastry. Dwa punkty należą do tego samego klastra, jeśli ich odległość w czasie nie przekracza skonfigurowanej tolerancji (domyślnie równej szerokości segmentu). Dla każdego klastra wyznaczane są:
+Per dataset, a curve captures how much the signal **changes character** around each time point. For each sample, compare:
 
-- środek ciężkości (indeks granicy),
-- lista aliasów, dla których granica została wykryta,
-- wskaźnik wsparcia (support) — odsetek aliasów potwierdzających tę granicę.
+- mean and standard deviation in the **left** window,
+- mean and standard deviation in the **right** window.
 
----
-
-## Etap 13 — Filtrowanie klastrów
-
-Klastry graniczne są następnie filtrowane według kryterium minimalnej odległości między granicami. Granice zbyt bliskie poprzedniej granicy lub skrajom sygnału są odrzucane, aby zapewnić, że każdy segment ma minimalną użyteczną długość.
+**Intensity** at a point = |Δmean| + ½|Δstd|. The curve is normalized (e.g. to the **95th percentile**) and smoothed with a **Gaussian** whose width depends on the configured segment width.
 
 ---
 
-## Etap 14 — Klasyfikacja jakości granic
+## Stage 10 — Segmentation breakpoints (per alias)
 
-Dla każdego akceptowanego klastra granicznego wyznaczana jest ocena jakości na trzech poziomach:
+Per alias, the downsampled signal is analyzed with **`ruptures`**, **Window** model, **RBF** cost. Breakpoint counts **k = 1 … 20** are evaluated; for each *k*:
 
-- **strong_shared** — granica potwierdzona przez co najmniej 2 aliasy z wskaźnikiem wsparcia ≥ 0,66,
-- **moderate_shared** — granica potwierdzona przez 2 lub więcej aliasów albo o wsparciu ≥ 0,5 lub lokalnym Z-score ≥ 0,5,
-- **weak_or_individual** — granica wykryta tylko dla jednego datasetu bez silnego sygnału na krzywej konsensusu.
+- **cost** — total model cost,
+- **BIC** — Bayesian information criterion (penalizes too many segments).
 
-Do każdej granicy dołączane są dodatkowe informacje diagnostyczne: lokalny Z-score na krzywej konsensusu, indeksy i wartości najbliższych szczytów po lewej i prawej stronie, głębokości dolin po obu stronach granicy.
-
----
-
-## Etap 15 — Budowanie segmentów
-
-Na podstawie zaakceptowanych granic pipeline tworzy listę segmentów. Każdy segment opisany jest:
-
-- numerem porządkowym,
-- znacznikiem czasowym początku i końca (jako timestamp z danych),
-- czasem relatywnym początku i końca (w minutach),
-- indeksami próbek w zdecymowanej ramce danych,
-- przypisaną metadaną jakości granicy zamykającej segment.
+Optimal *k* uses an **elbow** on the cost curve or **BIC** minimization; manual *k* per alias or globally is allowed. Output: breakpoint **indices** in the decimated grid.
 
 ---
 
-## Analizy post-pipeline
+## Stage 11 — Consensus curve and peak detection
 
-Na podstawie wyniku pipeline'u dostępne są trzy niezależne obliczenia:
+**Consensus** = element-wise **maximum** across all alias intensity curves (moments where at least one participant shows a sharp change). The consensus curve is smoothed again with a Gaussian.
 
-- **Korelacje** — macierz korelacji Spearmana między wszystkimi aliasami, zarówno globalna (całość nagrania) jak i osobna dla każdego segmentu.
-- **Trendy** — współczynnik nachylenia regresji liniowej sygnału w każdym segmencie dla każdego aliasu (kierunek i tempo zmiany pobudzenia).
-- **Eksport statystyk** — dla wybranych segmentów i aliasów: count, mean, std, min, Q1, mediana, Q3, max — gotowe wiersze do eksportu CSV lub bazy danych.
+**Peaks** on consensus use:
+
+- minimum distance between peaks (from segment width),
+- minimum height (**60th percentile** of the curve),
+- minimum prominence (**35%** of the **75th percentile**).
+
+Peaks do **not** define segment borders directly; they provide **diagnostic context** for boundary quality.
 
 ---
 
-## Stany pośrednie przechowywane w wyniku
+## Stage 12 — Clustering breakpoints
 
-Pipeline raportuje stan danych na każdym etapie przetwarzania:
+Breakpoints from all aliases are clustered: two points share a cluster if their **time distance** ≤ configured tolerance (default tied to segment width). Per cluster:
 
-| Stan | Opis |
-|---|---|
-| `raw` | Dane bezpośrednio po parsowaniu |
-| `synced` | Po synchronizacji do wspólnego okna czasowego |
-| `clean` | Po usunięciu artefaktów i filtracji |
-| `scaled` | Po opcjonalnym skalowaniu i przycięciu do okna analizy |
-| `merged_scaled` | Scalona ramka z pełną rozdzielczością |
-| `merged_decimated` | Po downsamplingu — podstawa dla segmentacji |
+- centroid (boundary index),
+- list of aliases that contributed,
+- **support** — fraction of aliases agreeing.
+
+---
+
+## Stage 13 — Filtering clusters
+
+Clusters are filtered by **minimum spacing** between boundaries. Boundaries too close to the previous one or to signal ends are rejected so each segment has a minimum useful length.
+
+---
+
+## Stage 14 — Boundary quality classification
+
+Each accepted cluster gets one of three quality labels:
+
+- **strong_shared** — at least **2** aliases and support **≥ 0.66**,
+- **moderate_shared** — **2+** aliases, or support **≥ 0.5**, or local consensus Z-score **≥ 0.5**,
+- **weak_or_individual** — single-dataset boundary without strong consensus context.
+
+Diagnostics include local Z-score on consensus, nearest peak indices/values left and right, and valley depths on both sides.
+
+---
+
+## Stage 15 — Building segments
+
+Accepted boundaries yield **segments** described by:
+
+- sequence number,
+- start/end **timestamps** (from data),
+- relative start/end **minutes**,
+- sample indices in the **decimated** frame,
+- metadata for the **closing** boundary quality.
+
+---
+
+## Post-pipeline analytics
+
+Three independent computations on the pipeline result:
+
+- **Correlations** — Spearman matrix between all aliases, **global** (full recording) and **per segment**.
+- **Trends** — linear regression slope per segment per alias (direction and rate of arousal change).
+- **Statistics export** — for chosen segments and aliases: count, mean, std, min, Q1, median, Q3, max — ready for CSV or database export.
+
+---
+
+## Intermediate states in the result
+
+The pipeline exposes data at each processing stage:
+
+| Key | Description |
+| --- | ----------- |
+| `raw` | Right after parsing |
+| `synced` | After sync to the common time window |
+| `clean` | After artifact removal and filtering |
+| `scaled` | After optional scaling and analysis window |
+| `merged_scaled` | Merged frame at full resolution |
+| `merged_decimated` | After downsampling — input to segmentation |

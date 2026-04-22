@@ -753,16 +753,22 @@ def run_pipeline(dataset_files: dict[str, Path], config: PipelineConfig) -> Pipe
             raise PipelineError(f"Dataset {alias} parse failed: {exc}") from exc
         parsed[alias] = df
 
-    start_time = max(df["time"].min() for df in parsed.values())
-    stop_time = min(df["time"].max() for df in parsed.values())
-    if start_time >= stop_time:
-        raise PipelineError("Datasets do not overlap in time")
+    sync_window_start = max(df["time"].min() for df in parsed.values())
+    sync_window_stop = min(df["time"].max() for df in parsed.values())
+    # Keep strict absolute-time sync when possible, but allow fallback to
+    # relative-time alignment for recordings from different sessions.
+    use_absolute_time_sync = sync_window_start < sync_window_stop
 
     dataset_states: dict[str, DatasetPipelineState] = {}
     cleaning_summary_by_alias: dict[str, DatasetCleaningSummary] = {}
     for alias in aliases:
         raw_df = parsed[alias].copy()
-        synced = raw_df[(raw_df["time"] >= start_time) & (raw_df["time"] <= stop_time)].reset_index(drop=True)
+        if use_absolute_time_sync:
+            synced = raw_df[(raw_df["time"] >= sync_window_start) & (raw_df["time"] <= sync_window_stop)].reset_index(
+                drop=True
+            )
+        else:
+            synced = raw_df.reset_index(drop=True)
         if synced.empty:
             raise PipelineError(f"Dataset {alias} is empty after time synchronization")
 

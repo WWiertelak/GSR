@@ -4,8 +4,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 
-def build_esense_csv(path: Path, *, time_column: str = "TIMESTAMP", rows: int = 180, seed_offset: float = 0.0) -> None:
-    base = datetime.strptime("12:00:00:000", "%H:%M:%S:%f")
+def build_esense_csv(
+    path: Path,
+    *,
+    time_column: str = "TIMESTAMP",
+    rows: int = 180,
+    seed_offset: float = 0.0,
+    start_time: str = "12:00:00:000",
+) -> None:
+    base = datetime.strptime(start_time, "%H:%M:%S:%f")
 
     lines: list[str] = ["Device: test;", "DESCRIPTION;VALUE"]
     for idx in range(28):

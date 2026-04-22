@@ -56,6 +56,22 @@ def test_pipeline_end_to_end(tmp_path: Path) -> None:
     )
 
 
+def test_pipeline_uses_relative_time_fallback_when_datasets_do_not_overlap_absolutely(tmp_path: Path) -> None:
+    file_a = tmp_path / "fallback-a.csv"
+    file_b = tmp_path / "fallback-b.csv"
+
+    build_esense_csv(file_a, rows=240, seed_offset=0.0, start_time="12:00:00:000")
+    build_esense_csv(file_b, rows=240, seed_offset=0.7, start_time="14:30:00:000")
+
+    config = PipelineConfig(scaling_enabled=True, downsample_interval_seconds=1)
+    result = run_pipeline({"A": file_a, "B": file_b}, config)
+
+    assert result.aliases == ["A", "B"]
+    assert result.merged_scaled.shape[0] > 0
+    assert float(result.dataset_states["A"].synced["relative_time"].min()) == 0.0
+    assert float(result.dataset_states["B"].synced["relative_time"].min()) == 0.0
+
+
 def test_pipeline_respects_manual_segment_k_override(tmp_path: Path) -> None:
     file_a = tmp_path / "manual-k-a.csv"
     file_b = tmp_path / "manual-k-b.csv"

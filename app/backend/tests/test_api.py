@@ -97,6 +97,40 @@ def test_full_api_flow(client: TestClient, tmp_path: Path) -> None:
     assert "project_id" in download_response.text.splitlines()[0]
 
 
+def test_preview_accepts_datasets_without_absolute_time_overlap(client: TestClient, tmp_path: Path) -> None:
+    project_response = client.post(
+        "/projects",
+        json={"name": "Preview Relative Sync", "description": "no absolute overlap", "ui_language": "pl,en"},
+    )
+    assert project_response.status_code == 201
+    project_id = project_response.json()["id"]
+
+    file_a = tmp_path / "relative-a.csv"
+    file_b = tmp_path / "relative-b.csv"
+    build_esense_csv(file_a, rows=220, seed_offset=0.0, start_time="12:00:00:000")
+    build_esense_csv(file_b, rows=220, seed_offset=0.4, start_time="16:00:00:000")
+
+    upload_response = client.post(
+        f"/projects/{project_id}/datasets/upload",
+        data={"aliases": json.dumps(["A", "B"])},
+        files=[
+            ("files", (file_a.name, file_a.read_bytes(), "text/csv")),
+            ("files", (file_b.name, file_b.read_bytes(), "text/csv")),
+        ],
+    )
+    assert upload_response.status_code == 200
+
+    preview_response = client.post(
+        f"/projects/{project_id}/pipeline/preview",
+        json={"config": {"scaling_enabled": True}},
+    )
+    assert preview_response.status_code == 200
+    payload = preview_response.json()
+    assert payload["aliases"] == ["A", "B"]
+    assert payload["range"]["from"] == pytest.approx(0.0)
+    assert payload["range"]["to"] > 0.0
+
+
 def test_segment_analysis_requires_scaling(client: TestClient, tmp_path: Path) -> None:
     project_response = client.post(
         "/projects",
